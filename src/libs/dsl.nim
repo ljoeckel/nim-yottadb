@@ -1414,10 +1414,16 @@ const
   YDB_PREFIXES = ["^", INDIRECTION]
 
 func isYdbWrite(node: NimNode): bool {.inline.} =
-    ## `^Global(..) = value`, `@var = value`
-    node.kind == nnkAsgn and node[0].kind == nnkPrefix and node[0].len == 2 and
-        node[0][0].kind in {nnkIdent, nnkSym} and
-        node[0][0].strVal in YDB_PREFIXES
+    ## `^Global(..) = value`, `@var = value`, `@var(..) = value`
+    if node.kind != nnkAsgn: return false
+    let lhs = node[0]
+    if lhs.kind == nnkPrefix and lhs.len == 2 and
+        lhs[0].kind in {nnkIdent, nnkSym} and lhs[0].strVal in YDB_PREFIXES:
+        return true
+    # `@var(subscripts) = value` parses as Asgn(Call(Prefix(@, var), ..), ..)
+    lhs.kind == nnkCall and lhs.len > 0 and lhs[0].kind == nnkPrefix and
+        lhs[0].len == 2 and lhs[0][0].kind in {nnkIdent, nnkSym} and
+        lhs[0][0].strVal == INDIRECTION
 
 proc rewriteYdb(node: NimNode): NimNode
 
@@ -1626,6 +1632,14 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
             keysToString(cur)
         else:
             EMPTY_STRING
+    elif qt == qtValue:
+        let rc = step()
+        if rc != YDB_OK: return EMPTY_STRING
+        if subs.len > 0:
+            subs[^1] = nextSub
+        else:
+            subs.add(nextSub)
+        ydb_get(cur)
     elif qt == qtKv:
         let rc = step()
         if rc != YDB_OK: return (EMPTY_STRING, EMPTY_STRING)

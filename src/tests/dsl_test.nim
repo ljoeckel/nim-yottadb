@@ -1,192 +1,226 @@
 import std/[unittest]
 import yottadb
 
+# Systematic Query/Order coverage (expression forms). The iterator forms are
+# covered in `dsliterators.nim`; local traversal in `nextnode.nim`.
+
+const
+  ALL_KEYS = @[
+    "^LL(HAUS)",
+    "^LL(HAUS,ELEKTRIK)",
+    "^LL(HAUS,ELEKTRIK,DOSEN)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,1)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,2)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,3)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,4)",
+    "^LL(HAUS,ELEKTRIK,KABEL)",
+    "^LL(HAUS,ELEKTRIK,KABEL,FARBEN)",
+    "^LL(HAUS,ELEKTRIK,KABEL,FIN)",
+    "^LL(HAUS,ELEKTRIK,KABEL,STAERKEN)",
+    "^LL(HAUS,ELEKTRIK,SICHERUNGEN)",
+    "^LL(HAUS,FLAECHEN,RAUM1)",
+    "^LL(HAUS,FLAECHEN,RAUM2)",
+    "^LL(HAUS,HEIZUNG)",
+    "^LL(HAUS,HEIZUNG,MESSGERAETE)",
+    "^LL(HAUS,HEIZUNG,ROHRE)",
+    "^LL(LAND)",
+    "^LL(LAND,FLAECHEN)",
+    "^LL(LAND,NUTZUNG)",
+    "^LL(ORT)"]
+  ALL_KEYS_REV = @[
+    "^LL(ORT)",
+    "^LL(LAND,NUTZUNG)",
+    "^LL(LAND,FLAECHEN)",
+    "^LL(LAND)",
+    "^LL(HAUS,HEIZUNG,ROHRE)",
+    "^LL(HAUS,HEIZUNG,MESSGERAETE)",
+    "^LL(HAUS,HEIZUNG)",
+    "^LL(HAUS,FLAECHEN,RAUM2)",
+    "^LL(HAUS,FLAECHEN,RAUM1)",
+    "^LL(HAUS,ELEKTRIK,SICHERUNGEN)",
+    "^LL(HAUS,ELEKTRIK,KABEL,STAERKEN)",
+    "^LL(HAUS,ELEKTRIK,KABEL,FIN)",
+    "^LL(HAUS,ELEKTRIK,KABEL,FARBEN)",
+    "^LL(HAUS,ELEKTRIK,KABEL)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,4)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,3)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,2)",
+    "^LL(HAUS,ELEKTRIK,DOSEN,1)",
+    "^LL(HAUS,ELEKTRIK,DOSEN)",
+    "^LL(HAUS,ELEKTRIK)",
+    "^LL(HAUS)"]
 
 proc setupLL() =
+  Kill: ^LL
   Set:
-    ^LL("HAUS")=""
-    ^LL("HAUS", "ELEKTRIK")=""
-    ^LL("HAUS", "ELEKTRIK", "DOSEN")=""
+    ^LL("HAUS") = ""
+    ^LL("HAUS", "ELEKTRIK") = ""
+    ^LL("HAUS", "ELEKTRIK", "DOSEN") = ""
     ^LL("HAUS", "ELEKTRIK", "DOSEN", "1") = "Telefondose"
     ^LL("HAUS", "ELEKTRIK", "DOSEN", "2") = "Steckdose"
     ^LL("HAUS", "ELEKTRIK", "DOSEN", "3") = "IP-Dose"
     ^LL("HAUS", "ELEKTRIK", "DOSEN", "4") = "KFZ-Dose"
-    ^LL("HAUS", "ELEKTRIK", "KABEL")=""
-    ^LL("HAUS", "ELEKTRIK", "KABEL", "FARBEN")=""
-    ^LL("HAUS", "ELEKTRIK", "KABEL", "FIN")=""
-    ^LL("HAUS", "ELEKTRIK", "KABEL", "STAERKEN")=""
-    ^LL("HAUS", "ELEKTRIK", "SICHERUNGEN")=""
-    ^LL("HAUS", "FLAECHEN", "RAUM1")=""
-    ^LL("HAUS", "FLAECHEN", "RAUM2")=""
-    ^LL("HAUS", "FLAECHEN", "RAUM2")=""
-    ^LL("HAUS", "HEIZUNG")=""
-    ^LL("HAUS", "HEIZUNG", "MESSGERAETE")=""
-    ^LL("HAUS", "HEIZUNG", "ROHRE")=""
-    ^LL("LAND")=""
-    ^LL("LAND", "FLAECHEN")=""
-    ^LL("LAND", "NUTZUNG")=""
-    ^LL("ORT")=""
-
-  Set:
-    ^XX(1,2,3)=123
-    ^XX(1,2,3,7)=1237
-    ^XX(1,2,4)=124
-    ^XX(1,2,5,9)=1259
-    ^XX(1,6)=16
-    ^XX("B",1)="AB"
-
-  Set:
-    ^X(1, "A")="1.A"
-    ^X(3)=3
-    ^X(4)="B"
-    ^X(5)="F"
-    ^X(5,1)="D"
-    ^X(5,2)="E"
-    ^X(6)="G"
-    ^X(7,3)="H"
-  
+    ^LL("HAUS", "ELEKTRIK", "KABEL") = ""
+    ^LL("HAUS", "ELEKTRIK", "KABEL", "FARBEN") = ""
+    ^LL("HAUS", "ELEKTRIK", "KABEL", "FIN") = ""
+    ^LL("HAUS", "ELEKTRIK", "KABEL", "STAERKEN") = ""
+    ^LL("HAUS", "ELEKTRIK", "SICHERUNGEN") = ""
+    ^LL("HAUS", "FLAECHEN", "RAUM1") = ""
+    ^LL("HAUS", "FLAECHEN", "RAUM2") = ""
+    ^LL("HAUS", "HEIZUNG") = ""
+    ^LL("HAUS", "HEIZUNG", "MESSGERAETE") = ""
+    ^LL("HAUS", "HEIZUNG", "ROHRE") = ""
+    ^LL("LAND") = ""
+    ^LL("LAND", "FLAECHEN") = ""
+    ^LL("LAND", "NUTZUNG") = ""
+    ^LL("ORT") = ""
 
 # ------------ Test procs ------------
 
-proc testQuery() =
-  var node, value: string
-  var nodeseq: seq[string]
+proc testQueryForward() =
+  # full forward traversal, chaining through the returned key
+  var collected: seq[string]
+  var node = Query ^LL
+  assert node == ALL_KEYS[0]
+  while node.len > 0:
+    collected.add node
+    node = Query @node
+  assert collected == ALL_KEYS
 
-  # as full qualified global/subscript
-  node = Query ^LL
-  assert node == "^LL(HAUS)"
-
-  # as seq[string]
-  nodeseq = Query @node.keys
+  # start after a key given as seq[string]
+  var first = Query ^LL
+  var nodeseq = Query @first.keys
   assert nodeseq == @["HAUS", "ELEKTRIK"]
+  assert (Query ^LL(nodeseq)) == ALL_KEYS[2]
 
-  # use seq[string] as keys
-  node = Query ^LL(nodeseq)
-  assert node == "^LL(HAUS,ELEKTRIK,DOSEN)"
+  # different starting points
+  assert (Query ^LL("HAUS")) == ALL_KEYS[1]
+  assert (Query ^LL("HAUS", "ELEKTRIK")) == ALL_KEYS[2]
+  assert (Query ^LL()) == ALL_KEYS[0]
+  assert (Query ^LL("ORT")) == ""          # last node
+  assert (Query ^LL("zzz")) == ""          # nothing follows
 
-  node = Query @node
-  assert node == "^LL(HAUS,ELEKTRIK,DOSEN,1)"
-  assert "Telefondose" == Get @node
 
-  value = Query @node.val
-  assert "Steckdose" == value
-
-  (node, value) = Query @node.kv
-  assert node == "^LL(HAUS,ELEKTRIK,DOSEN,2)"
-  assert "Steckdose" == value
+proc testQueryPostfixes() =
+  assert (Query ^LL.keys) == @["HAUS"]
+  assert (Query ^LL("HAUS", "ELEKTRIK", "DOSEN", "1").keys) ==
+         @["HAUS", "ELEKTRIK", "DOSEN", "2"]
+  assert (Query ^LL("HAUS", "ELEKTRIK", "DOSEN", "1").val) == "Steckdose"
+  assert (Query ^LL("HAUS", "ELEKTRIK", "DOSEN", "1").kv) ==
+         ("^LL(HAUS,ELEKTRIK,DOSEN,2)", "Steckdose")
+  assert (Query ^LL.count) == ALL_KEYS.len
+  assert (Query ^LL.reverse.count) == ALL_KEYS.len
+  assert (Query ^LL("ORT").keys) == @[]
+  assert (Query ^LL("zzz").keys) == @[]
+  assert (Query ^LL("ORT").val) == ""
+  assert (Query ^LL("ORT").kv) == ("", "")
 
 
 proc testQueryReverse() =
-  var node:string
-  var nodeseq: seq[string]
+  var collected: seq[string]
+  var node = Query ^LL.reverse
+  assert node == ALL_KEYS_REV[0]
+  while node.len > 0:
+    collected.add node
+    node = Query @node.reverse
+  assert collected == ALL_KEYS_REV
 
-  # as full qualified global/subscript
-  node = Query ^LL.reverse
-  assert node == "^LL(ORT)"
-
-  # as seq[string]
-  nodeseq = Query @node.keys.reverse
-  assert nodeseq == @["LAND", "NUTZUNG"]
-
-  # use seq[string] as keys
-  node = Query ^LL(nodeseq).reverse
-  assert node == "^LL(LAND,FLAECHEN)"
-
-  node = Query @node.reverse
-  assert node == "^LL(LAND)"
-
-  node = "^LL(HAUS,ELEKTRIK,DOSEN,2)"
-  var value = Query @node.val.reverse
-  assert "Telefondose" == value
-
-  (node, value) = Query @node.kv.reverse
-  assert node == "^LL(HAUS,ELEKTRIK,DOSEN,1)"
-  assert "Telefondose" == value
+  assert (Query ^LL("HAUS", "ELEKTRIK").reverse) == "^LL(HAUS)"
+  assert (Query ^LL("HAUS", "ELEKTRIK", "DOSEN", "2").reverse) ==
+         "^LL(HAUS,ELEKTRIK,DOSEN,1)"
+  assert (Query ^LL("HAUS", "ELEKTRIK", "DOSEN", "2").val.reverse) == "Telefondose"
+  assert (Query ^LL("HAUS", "ELEKTRIK", "DOSEN", "2").kv.reverse) ==
+         ("^LL(HAUS,ELEKTRIK,DOSEN,1)", "Telefondose")
+  assert (Query ^LL("HAUS").reverse) == ""     # nothing before the first node
 
 
-proc testQuery2() =
-  let expectedKeys = @["^XX(1,2,3)", "^XX(1,2,3,7)", "^XX(1,2,4)", "^XX(1,2,5,9)", "^XX(1,6)", "^XX(B,1)"]
-  let expectedKeysReverse = @["^XX(B,1)","^XX(1,6)","^XX(1,2,5,9)","^XX(1,2,4)","^XX(1,2,3,7)","^XX(1,2,3)"]
+proc testOrderForward() =
+  # plain subscripts at the root level
+  var subs: seq[string]
+  var s = Order ^LL
+  while s.len > 0:
+    subs.add s
+    s = Order ^LL(s)
+  assert subs == @["HAUS", "LAND", "ORT"]
 
-  # Go forwards with 'Query'
-  block:
-    var results: seq[string]
-    var node = Query ^XX
-    while node.len > 0:
-      results.add(node)
-      node = Query @node
+  # the same walk using .key and indirection
+  var key = Order ^LL.key
+  assert key == "^LL(HAUS)"
+  key = Order @key.key
+  assert key == "^LL(LAND)"
+  key = Order @key.key
+  assert key == "^LL(ORT)"
 
-    assert results.len == 6
-    assert results == expectedKeys
+  # children of a node (trailing empty subscript)
+  assert (Order ^LL("HAUS", "")) == "ELEKTRIK"
+  assert (Order ^LL("HAUS", "ELEKTRIK")) == "FLAECHEN"
+  assert (Order ^LL("HAUS", "HEIZUNG")) == ""
+  assert (Order ^LL("HAUS", "ELEKTRIK", "DOSEN", "")) == "1"
 
-  # Go forwards with 'QueryItr'
-  block:
-    var results: seq[string]
-    for node in QueryItr ^XX:
-      results.add(node)
-
-    assert results.len == 6
-    assert results == expectedKeys
-
-  # Go backwards with Query
-  block:
-    var results: seq[string]
-    var node = Query ^XX.reverse
-    while node.len > 0:
-      results.add(node)
-      node = Query @node.reverse
-    assert results.len == 6
-    assert expectedKeysReverse == results
-
-  # Go backwards with 'QueryItr'
-  block:
-    var results: seq[string]
-    for node in QueryItr ^XX.reverse:
-      results.add(node)
-    assert results.len == 6
-    assert expectedKeysReverse == results
-
-proc testQueryCount() =
-  var cnt = 0
-  for node in QueryItr ^LL:
-    inc(cnt)
-  assert cnt == 21
-
-  cnt = Query ^LL.count
-  assert cnt == 21
-
-proc testNextOrder() =
-  var node2 = Order @"^LL(HAUS,ELEKTRIK,DOSEN,1)"
-  assert node2 == "2"
-  var node3 = Order @"^LL(HAUS,ELEKTRIK,DOSEN,2)".keys
-  assert node3 == @["HAUS", "ELEKTRIK", "DOSEN", "3"]
+  # postfixes
+  assert (Order ^LL.count) == 3
+  assert (Order ^LL("HAUS", "").keys) == @["HAUS", "ELEKTRIK"]
+  assert (Order ^LL("HAUS", "").count) == 3
+  assert (Order ^LL("HAUS", "").key) == "^LL(HAUS,ELEKTRIK)"
+  assert (Order ^LL("HAUS", "").val) == ""
+  assert (Order ^LL("HAUS", "").kv) == ("ELEKTRIK", "")
+  assert (Order ^LL("HAUS", "ELEKTRIK", "DOSEN", "").keys) ==
+         @["HAUS", "ELEKTRIK", "DOSEN", "1"]
+  assert (Order ^LL("HAUS", "ELEKTRIK", "DOSEN", "").val) == "Telefondose"
+  assert (Order ^LL("HAUS", "ELEKTRIK", "DOSEN", "").kv) == ("1", "Telefondose")
+  assert (Order ^LL("HAUS", "ELEKTRIK", "DOSEN", "").count) == 4
 
 
-proc testPrevOrder() =
-  var node = Order @"^LL(HAUS,ELEKTRIK,DOSEN,2)".reverse
-  assert node == "1"
-  
-  node = Order @"^LL(HAUS,ELEKTRIK,DOSEN,2)".key.reverse
-  assert node == "^LL(HAUS,ELEKTRIK,DOSEN,1)"
+proc testOrderReverse() =
+  var subs: seq[string]
+  var s = Order ^LL.reverse
+  while s.len > 0:
+    subs.add s
+    s = Order ^LL(s).reverse
+  assert subs == @["ORT", "LAND", "HAUS"]
 
-  node = Order @node.reverse
-  assert node == ""
-  
-  node = Order @"^LL(HAUS,ELEKTRIK,)".reverse.key
-  assert node == "^LL(HAUS,ELEKTRIK,SICHERUNGEN)"
-  
-  node = Order @node.reverse.key
-  assert node == "^LL(HAUS,ELEKTRIK,KABEL)"
-  
-  node = Order @node.reverse.key
-  assert node == "^LL(HAUS,ELEKTRIK,DOSEN)"
+  assert (Order ^LL("HAUS", "").reverse) == "HEIZUNG"
+  assert (Order ^LL("HAUS", "HEIZUNG").reverse) == "FLAECHEN"
+  assert (Order ^LL("HAUS", "ELEKTRIK", "DOSEN", "").reverse) == "4"
+  assert (Order ^LL("HAUS", "ELEKTRIK", "DOSEN", "").key.reverse) ==
+         "^LL(HAUS,ELEKTRIK,DOSEN,4)"
+  assert (Order ^LL("HAUS", "").keys.reverse) == @["HAUS", "HEIZUNG"]
+  assert (Order ^LL().keys.reverse) == @["ORT"]
+
+
+proc testOrderIndirection() =
+  # empty trailing subscript and indirection keys, forward and reverse
+  assert (Order @"^LL(HAUS,ELEKTRIK,DOSEN,1)") == "2"
+  assert (Order @"^LL(HAUS,ELEKTRIK,DOSEN,2)".keys) ==
+         @["HAUS", "ELEKTRIK", "DOSEN", "3"]
+  assert (Order @"^LL(HAUS,ELEKTRIK,DOSEN,2)".reverse) == "1"
+  assert (Order @"^LL(HAUS,ELEKTRIK,DOSEN,2)".key.reverse) ==
+         "^LL(HAUS,ELEKTRIK,DOSEN,1)"
+  assert (Order @"^LL(HAUS,ELEKTRIK,DOSEN,1)".reverse) == ""
+  assert (Order @"^LL(HAUS,ELEKTRIK,)".reverse.key) ==
+         "^LL(HAUS,ELEKTRIK,SICHERUNGEN)"
+  assert (Order @"^LL(HAUS,ELEKTRIK,SICHERUNGEN)".reverse.key) ==
+         "^LL(HAUS,ELEKTRIK,KABEL)"
+  assert (Order @"^LL(HAUS,ELEKTRIK,KABEL)".reverse.key) ==
+         "^LL(HAUS,ELEKTRIK,DOSEN)"
+
+
+proc testOrderEdgeCases() =
+  assert (Query ^LL().keys) == @["HAUS"]
+  assert (Order ^LL().keys) == @["HAUS"]
+  assert (Order ^LL("HAUS", "zzz").keys.reverse) == @["HAUS", "HEIZUNG"]
+  assert (Order ^LL("zzz").keys.reverse) == @["ORT"]
+  assert (Order ^NOTEXIST) == ""
+  assert (Order ^NOTEXIST.count) == 0
+  assert (Order ^NOTEXIST.keys) == @[]
 
 
 when isMainModule:
   setupLL()
-  test "Query": testQuery()
+  test "Query forward": testQueryForward()
+  test "Query postfixes": testQueryPostfixes()
   test "Query reverse": testQueryReverse()
-  test "Query": testQuery2()
-  test "Query count": testQueryCount()
-  test "testNextOrder": testNextOrder()
-  test "testPrevOrder": testPrevOrder()
+  test "Order forward": testOrderForward()
+  test "Order reverse": testOrderReverse()
+  test "Order indirection": testOrderIndirection()
+  test "Order edge cases": testOrderEdgeCases()

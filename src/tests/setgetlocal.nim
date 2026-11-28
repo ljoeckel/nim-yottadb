@@ -1,170 +1,166 @@
-import std/[unittest, strformat]
+import std/[unittest]
 import yottadb
 
-proc simple() =
-  Set: localvar="xyz"
-  assert "xyz" == Get(localvar)
-  assert "xyz" == Get localvar
+# Systematic Set/Get coverage for local variables.
+# Globals are covered in `setget.nim`, indirection in `indirection.nim`.
+# YottaDB local names must not contain underscores.
+
+proc testLocalBasics() =
+  Kill: LCLBASE
+  Set: LCLBASE = "root"
+  assert "root" == Get LCLBASE
+  assert "root" == Get(LCLBASE)
 
   Set:
-      localvar2 = "abc"
-      localvar3 = "def"
-  assert "abc" & "def" == Get(localvar2) & Get(localvar3)
-  assert "abc" & "def" == (Get localvar2) & (Get localvar3)
+    LCLA = "a"
+    LCLB = "b"
+  assert "a" == Get LCLA
+  assert "b" == Get LCLB
 
-proc testLocals() =
-    Set: LOCAL = "a single local"
-    assert "a single local" == Get LOCAL
+  # value forms: literals, expressions, variables and a Get as RHS
+  let someInt = 11
+  Set:
+    LCLBASE("int") = 42
+    LCLBASE("float") = 1.5
+    LCLBASE("char") = 'x'
+    LCLBASE("string") = "abc"
+    LCLBASE("bool") = true
+    LCLBASE("expr") = 2 + 3 * 4
+    LCLBASE("var") = someInt
+  assert "42" == Get LCLBASE("int")
+  assert "1.5" == Get LCLBASE("float")
+  assert "x" == Get LCLBASE("char")
+  assert "abc" == Get LCLBASE("string")
+  assert "true" == Get LCLBASE("bool")
+  assert "14" == Get LCLBASE("expr")
+  assert "11" == Get LCLBASE("var")
 
-    Set:
-        LOCAL = "Hallo"
-        LOCAL(4711) = "Hello 4711"
-        LOCAL("4711", "ABC") = "Hello from 4711,ABC"
-    assert "Hallo" == Get LOCAL
-    assert "Hello 4711" == Get LOCAL(4711)
-    assert "Hello from 4711,ABC" == Get LOCAL("4711", "ABC")
+  Set: LCLBASE("copy") = Get LCLBASE("string")
+  assert "abc" == Get LCLBASE("copy")
 
-    let (a, b) = (Get LOCAL, Get LOCAL(4711))
-    assert a == "Hallo" and b == "Hello 4711"
+  # unlike a global, reading an undefined local raises LVUNDEF
+  assert 0 == Data LCLBASE("missing")
 
 
-proc testSetGetLocal() =
-  Kill: local
-
-  Set: local(1) = 1
-  assert "1" == Get local(1)
-  assert 1 == Get local(1).int
-  assert 1.0 == Get local(1).float
-
-  Set: local(1.1) = 1.1
-  assert "1.1" == Get local(1.1)
-  assert 1.1 == Get local(1.1).float
-  doAssertRaises(ValueError): discard Get local(1.1).int
-
-  Set: local(1, 1) = 1
-  assert "1" == Get local(1, 1)
-  assert 1 == Get local(1, 1).int
-  assert 1.0 == Get local(1, 1).float
-
-  Set: local("11") = 11
-  assert "11" == Get local("11")
-  assert 11 == Get local("11").int
-  assert 11.0 == Get local("11").float
-
-  Set: local("11", "1") = 11.1
-  assert "11.1" == Get local("11", "1")
-  doAssertRaises(ValueError): discard Get local("11", "1").int
-  assert 11.1 == Get local("11", "1").float
-
-  var id = 2
-  Set: local(id) = id
-  assert "2" == Get local(id)
-  assert 2 == Get local(id).int
-  assert 2.0 == Get local(id).float
-
-  Set: local(id, id) = 12
-  assert "12" == Get local(id, id)
-  assert 12 == Get local(id, id).int
-  assert 12.0 == Get local(id, id).float
-
-  Set: local(id, id, "x") = 12
-  assert "12" == Get local(id, id, "x")
-  assert 12 == Get local(id, id, "x").int
-  assert 12.0 == Get local(id, id, "x").float
-
-  let id2 = @["3"]
-  Set: local(id2) = 3
-  assert "3" == Get local(id2)
-  assert 3 == Get local(id2).int
-  assert 3.0 == Get local(id2).float
-
-  let id3 = @["3", "x"]
-  Set: local(id3) = 3
-  assert "3" == Get local(id3)
-  assert 3 == Get local(id3).int
-  assert 3.0 == Get local(id3).float
-
-  Set: local(@["4", "x"]) = 4
-  assert "4" == Get local(@["4", "x"])
-  assert 4 == Get local(@["4", "x"]).int
-  assert 4.0 == Get local(@["4", "x"]).float
-
-  let x = "xx22xx"
-  Set: local(@["5", $x]) = 4
-  assert "4" == Get local(@["5", $x])
-  assert 4 == Get local(@["5", $x]).int
-  assert 4.0 == Get local(@["5", $x]).float
-
-  var local = fmt"local(3)"
-  Set: @local("x") = "3"
-  assert "3" == Get @local("x")
-  assert 3 == Get @local("x").int
-  assert 3.0 == Get @local("x").float
-
-proc setlocals() =
-  Set: local(1) = 1
-  assert "1" == Get local(1)
-  assert 1 == Get local(1).int
-  assert 1.0 == Get local(1).float
-
-  Set: local(1.1) = "1.1"
-  assert "1.1" == Get local(1.1)
-
-  var id = 2
-  Set:  
-    local(id) = id
-    local(id, id) = id
-    local(id,"X") = $id
-  assert $id == Get local(id)
-  assert $id == Get local(id, id)
-  assert $id == Get local(id, "X")
-  assert 0 == Data local(id, "Y")
-
-proc testLocals2() =
-  Set: gbl(1)=1
-  assert Get(gbl(1)) == "1"
-  let id = 2
-  Set: gbl(id) = 2
-  assert Get(gbl(id)) == "2"
-  let id2 = "3"
-  Set: gbl(id2) = 3
-  assert Get(gbl(id2)) == "3"
-  Set: gbl(@["4"])=4
-  assert Get(gbl(@["4"])) == "4"
-  let id3: Subscripts = @["5"]
-  Set: gbl(id3) = "5"
-  assert Get(gbl(id3)) == "5"
-  Set: gbl(1,1)="1.1"
-  assert Get(gbl(1,1)) == "1.1"
+proc testLocalSubscriptForms() =
+  Kill: LCLSUB
+  let i = 7
+  let f = 2.5
+  let s = "str"
+  let d = 99
+  let x = "xx"
+  let subs: Subscripts = @["a", "b"]
+  let iseq = @[1, 2]
 
   Set:
-    gbl(1)=11
-    gbl(id) = 22
-    gbl(id2) = 33
-    gbl(@["4"])=44
-    gbl(id3) = "55"
-    gbl(2, 2)="2.2"
-   
-  assert Get(gbl(1)) == "11"
-  assert Get(gbl(id)) == "22"
-  assert Get(gbl(id2)) == "33"
-  assert Get(gbl(@["4"])) == "44"
-  assert Get(gbl(id3)) == "55"
-  assert Get(gbl(2, 2)) == "2.2"
+    LCLSUB = "root"
+    LCLSUB(1) = "int-literal"
+    LCLSUB(1.5) = "float-literal"
+    LCLSUB("s") = "string-literal"
+    LCLSUB(i) = "int-var"
+    LCLSUB(f) = "float-var"
+    LCLSUB(s) = "string-var"
+    LCLSUB(i + 10) = "int-infix"
+    LCLSUB($d) = "dollar"
+    LCLSUB(s & "x") = "string-infix"
+    LCLSUB(@["a", 1, $x]) = "inline-seq"
+    LCLSUB(subs) = "seq-var"
+    LCLSUB(iseq) = "int-seq"
+    LCLSUB("mixed", i, f) = "mixed"
+    LCLSUB("1,1") = "comma"          # one subscript containing a comma
 
-  # get
-  var val = Get gbl(2, 2)
-  assert val == "2.2"
-  
-  # Data on localc
-  var dataKey = initYdbKey("gbl", "1")
-  assert ydb_data(dataKey) == 11
-  assert Data(gbl(1)) == 11
-  assert Data(gbl("1")) == 11
-  assert Data(gbl(1,1))  == 1
+  assert "root" == Get LCLSUB
+  assert "int-literal" == Get LCLSUB(1)
+  assert "float-literal" == Get LCLSUB(1.5)
+  assert "string-literal" == Get LCLSUB("s")
+  assert "int-var" == Get LCLSUB(i)
+  assert "float-var" == Get LCLSUB(f)
+  assert "string-var" == Get LCLSUB(s)
+  assert "int-infix" == Get LCLSUB(i + 10)
+  assert "dollar" == Get LCLSUB($d)
+  assert "string-infix" == Get LCLSUB(s & "x")
+  assert "inline-seq" == Get LCLSUB("a", "1", "xx")
+  assert "seq-var" == Get LCLSUB("a", "b")
+  assert "int-seq" == Get LCLSUB(1, 2)
+  assert "mixed" == Get LCLSUB("mixed", 7, 2.5)
+  assert "comma" == Get LCLSUB("1,1")
+  assert 1 == Data LCLSUB("1,1")
+
+  # the same node can be addressed through a seq and literals
+  assert Get LCLSUB(subs) == Get LCLSUB("a", "b")
+  assert Get LCLSUB(iseq) == Get LCLSUB(1, 2)
+  assert Get LCLSUB(@["a", 1, $x]) == Get LCLSUB("a", "1", "xx")
+
+  # a seq followed by further literal subscripts
+  let ext = @["users", "46"]
+  Set: LCLSUB(ext, "name") = "Martina"
+  assert "Martina" == Get LCLSUB(ext, "name")
+  assert "Martina" == Get LCLSUB("users", "46", "name")
 
 
-test "simple": simple()
-test "setGetLlocal": testSetGetLocal()
-test "setLocals": setLocals()
-test "setLocals2": testLocals2()
+proc testLocalConversions() =
+  Kill: LCLCV
+  Set:
+    LCLCV("int") = 42
+    LCLCV("float") = 1.5
+    LCLCV("bool") = true
+    LCLCV("seqInt") = @[1, 2, 3]
+    LCLCV("seqString") = @["a", "b"]
+  assert 42 == Get LCLCV("int").int
+  assert 42.0 == Get LCLCV("int").float
+  assert 1.5 == Get LCLCV("float").float
+  assert true == Get LCLCV("bool").bool
+  assert @[1, 2, 3] == Get LCLCV("seqInt").seqInt
+  assert @["a", "b"] == Get LCLCV("seqString").seqString
+  doAssertRaises(ValueError): discard Get LCLCV("float").int
+
+
+proc testLocalGlobalNamespace() =
+  Kill: ^NS
+  Kill: NS
+  Set:
+    ^NS = "global"
+    NS = "local"
+  assert "global" == Get ^NS
+  assert "local" == Get NS
+
+  Kill: NS
+  assert 0 == Data NS
+  assert "global" == Get ^NS
+
+
+proc testLocalData() =
+  Kill: LCLDTA
+  Set: LCLDTA = "value"
+  assert 1 == Data LCLDTA
+  Set: LCLDTA(1, 1) = "child"
+  assert 11 == Data LCLDTA
+  assert 10 == Data LCLDTA(1)
+  assert 0 == Data LCLDTA(2)
+  Kill: LCLDTA(1)
+  assert 1 == Data LCLDTA
+  Kill: LCLDTA
+  assert 0 == Data LCLDTA
+
+
+proc testLocalIndirection() =
+  var name = "LCLIND"
+  Kill @name
+  Set: @name = "via indirection"
+  assert "via indirection" == Get @name
+  assert 1 == Data @name
+
+  Set: @name(1) = 1
+  assert "1" == Get LCLIND(1)
+  assert "1" == Get @name(1)
+
+  name = "LCLIND(1)"
+  assert "1" == Get @name
+
+
+test "Basics": testLocalBasics()
+test "Subscript forms": testLocalSubscriptForms()
+test "Conversions": testLocalConversions()
+test "Namespace": testLocalGlobalNamespace()
+test "Data": testLocalData()
+test "Indirection": testLocalIndirection()

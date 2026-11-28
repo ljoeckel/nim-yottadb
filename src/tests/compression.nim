@@ -124,14 +124,9 @@ if isMainModule:
     var totalBytes = 0
     for chunk in RAW:
         inc totalBytes, chunk.len
-    echo "Payload: ", RAW.len, " blocks from ", projectRoot,
-         " (", humanBytes(totalBytes), ")"
+    echo "Payload: ", RAW.len, " blocks from ", projectRoot, " (", humanBytes(totalBytes), ")"
 
-    test "gzip":
-        testUncompressGzip(testCompressGzip())
-    test "zlib":
-        testUncompressZlib(testCompressZlib())
-    test "lz4":
-        testUncompressLz4(testCompressLz4())
-    test "zstd":
-        testUncompressZstd(testCompressZstd())
+    test "gzip": testUncompressGzip(testCompressGzip())
+    test "zlib": testUncompressZlib(testCompressZlib())
+    test "lz4":  testUncompressLz4(testCompressLz4())
+    test "zstd": testUncompressZstd(testCompressZstd())

@@ -23,13 +23,11 @@ const names = @[
 
 const examples = @[
     "src/examples/sayHello",
-    "src/examples/benchmark",
     "src/examples/clientser",
     "src/examples/hello_customer",
     "src/examples/tx",
     "src/examples/image_loader",
     "src/examples/vision",
-    "src/3n1/solver",
     #"m/bidwars",
     ]
 
@@ -39,6 +37,13 @@ const examples_threaded = @[
     "src/examples/tx_thread_dsl",
     "src/examples/tx_upcount_thread",
     "src/examples/ydbSet_thread",
+    ]
+
+const benchmarks = @[
+    "src/benchmarks/dsl_benchmarks",
+    "src/benchmarks/benchmark",
+    "src/benchmarks/bench_ydbkey",
+    "src/3n1/solver"
     ]
 
 task test, "Run nimyottadb unittests":
@@ -59,4 +64,10 @@ task examples, "Run example apps":
     for name in examples_threaded:
         echo fmt"Run {name} multi-threaded example"
         exec fmt"nim c -r -d:release --hints:off --verbosity:0 --threads:on {name}"
+        exec fmt"rm -f {name}"
+
+task bench, "Run DSL benchmarks":
+    for name in benchmarks:
+        echo fmt"Run {name} benchmark"
+        exec fmt"nim c -r -d:release --hints:off --verbosity:0 {name}"
         exec fmt"rm -f {name}"
