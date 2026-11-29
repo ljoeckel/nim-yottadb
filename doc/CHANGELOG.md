@@ -1,3 +1,93 @@
+# Changelog: v0.5.1 to v0.5.2
+
+## New features
+
+### Full YottaDB Call-In interface support
+
+- Added `src/libs/ydbci.nim`, a complete typed wrapper for the YottaDB Call-In
+  interface.
+- Covers all call-in types and directions:
+  - `ydb_int_t`, `ydb_uint_t`, `ydb_long_t`, `ydb_ulong_t`, `ydb_int64_t`,
+    `ydb_uint64_t`, `ydb_float_t`, `ydb_double_t`
+  - `ydb_char_t*`, `ydb_string_t*`, `ydb_buffer_t*`
+  - input (`I`), output (`O`), input/output (`IO`) parameters and return values
+- Supports `ydb_ci`, `ydb_ci_t`, `ydb_cip` and `ydb_cip_t`, including cached
+  `ci_name_descriptor` handles.
+- Added call-in table management and introspection:
+  `ydb_ci_tab_open`, `ydb_ci_tab_switch`, `ydb_ci_get_info`.
+- Added typed argument constructors (`ciInt`, `ciUint`, `ciLong`, `ciUlong`,
+  `ciInt64`, `ciUint64`, `ciFloat`, `ciDouble`, the corresponding `*Ptr`
+  constructors, `ciStr`, `ciChar`, `ciBuf`) and storage helpers
+  (`YdbString`, `YdbBuffer`, `YdbCharArray`).
+- Two invocation styles:
+  - Compile-time direct variadic calls (`ciCallC`, `ciCallCT`, `ciCipC`,
+    `ciCipCT`, plus `ciCallAnyC`/`ciCipAnyC` which select `_t` with
+    `--threads`). These support every type, including by-value
+    `ydb_float_t`/`ydb_double_t`.
+  - Dynamically built argument lists (`ciCall`, `ciCallT`, `ciCallRet`,
+    `ciCip`, ...) using `ydb_call_variadic_plist_func` and `gparam_list`.
+- The dynamic path cannot transport by-value `ydb_float_t`/`ydb_double_t`
+  (the C ABI passes those in floating-point registers); it raises a clear
+  `YdbError` instead. Use the direct calls or pointer parameters
+  (`I:ydb_float_t*`/`I:ydb_double_t*`) for such signatures.
+- Documented that a process must not mix the Simple API and SimpleThreadAPI.
+
+### DSL and API
+
+- Implemented the `Order ....val` postfix. It now returns the value of the
+  next/subsequent node instead of an empty string.
+- The `ydb:` block now accepts indirection writes with subscripts, e.g.
+  `@gbl(1) = value` in addition to `@gbl = value`.
+- Exported string decompression helpers `decompressGzip`, `decompressZlib`,
+  `decompressLz4` and `decompressZstd`.
+- Removed the unused `BROTLI` postfix entries (supported compression postfixes
+  remain `.gzip`, `.zlib`, `.lz4`, `.zstd`).
+
+### Benchmarks
+
+- Added a `nimble bench` task.
+- Moved the benchmarks from `src/examples` to `src/benchmarks` and added
+  `src/benchmarks/dsl_benchmarks.nim`; the `3n1` solver benchmark is now part
+  of `nimble bench`.
+- Benchmarks are no longer part of the unit test suite, keeping `nimble test`
+  fast.
+
+## Fixes
+
+- Fixed `Order .val` (see above).
+- Fixed indirection assignment with subscripts inside `ydb:` blocks.
+- Made `src/tests/compression.nim` self-contained: it now compresses the
+  project's own source code instead of reading word data from another
+  project's `^stopwordsDE` global.
+
+## Tests
+
+- Added `src/tests/callin_types.nim`, covering every call-in type, all
+  directions, return values, binary `ydb_string_t*` data, output
+  `ydb_string_t*`/`ydb_buffer_t*`/`ydb_char_t*` parameters, `ydb_cip`,
+  threaded entry points, call-in table switching and signature introspection.
+- Added typed call-in fixtures to `m/callm.ci` and `m/callm.m`.
+- Reworked and deduplicated the DSL tests (`setget`, `setgetlocal`, `dsl_test`,
+  `dsliterators`, `ydbdsl_test`) into systematic coverage of variable kinds,
+  subscript forms, value operations, conversions, Query/Order and
+  QueryItr/OrderItr postfixes.
+- `src/tests/callin.nim` now configures its own call-in fixtures and skips
+  cleanly when YottaDB or the fixtures are unavailable.
+- All unit tests compile with both `--threads:off` and `--threads:on`.
+
+## Tooling and documentation
+
+- Bumped the package version from 0.5.1 to 0.5.2.
+- Updated the Nimble test, example and benchmark lists.
+- Added `src/tests/callin_types` and `m/*.o` to `.gitignore`.
+- `src/examples/sayHello.nim` simplified to focus on `Set:`/`Get` and the
+  `ydb:` block.
+- Documented the typed Call-In API in `doc/callin_interface.md`,
+  `doc/user_guide.md` and `doc/dsl.md`.
+- Updated `bash/create_db.sh` (journaling disabled for the local test
+  database).
+
+
 # Changelog: v0.4.11 to v0.5.1
 
 ## Breaking changes
