@@ -459,6 +459,36 @@ CallM method1(data)
 
 For an example call-in table and M routines see `src/tests/callin.nim`.
 
+### Fully typed Call-Ins
+
+When a routine uses typed parameters/returns instead of the `CTX`/`RESULT`
+convention, use the typed API (`src/libs/ydbci.nim`). It covers every call-in
+type (`ydb_int_t` … `ydb_double_t`, `ydb_char_t*`, `ydb_string_t*`,
+`ydb_buffer_t*`), all directions (`I`, `O`, `IO`) and the `ydb_ci`,
+`ydb_ci_t`, `ydb_cip`, `ydb_cip_t` entry points.
+
+```nim
+# .ci: ciReturnInt : ydb_int_t* ciReturnInt^callm(I:ydb_int_t, I:ydb_int_t)
+var r: ydb_int_t
+ciCheck ciCallAnyC("ciReturnInt", ciIntPtr(r), ciInt(20), ciInt(22))
+assert r == 42
+
+# .ci: ciEcho : void ciEcho^callm(I:ydb_string_t*, I:ydb_long_t, I:ydb_double_t,
+#                                 O:ydb_buffer_t*, IO:ydb_long_t*)
+var io: ydb_long_t = 5
+var buf = newYdbBuffer(256)
+ciCheck ciCallAnyC("ciEcho", ciStr("abc"), ciLong(7), ciDouble(1.5),
+                   ciBuf(buf), ciLongPtr(io))
+assert buf.value == "abc|7|1.5"
+assert io == 6
+```
+
+Use `ciCallC`/`ciCallCT`/`ciCipC`/`ciCipCT` for an explicit API family, or
+`ciCallAnyC`/`ciCipAnyC` to follow `--threads`. The `ciCall`/`ciCip` variants
+take a dynamically built `varargs[YdbCiParam]` list but cannot carry by-value
+`float`/`double` (see `doc/callin_interface.md`). Complete examples are in
+`src/tests/callin_types.nim` and `m/callm.ci` / `m/callm.m`.
+
 ---
 
 ## 14. `Transaction` — atomic transactions

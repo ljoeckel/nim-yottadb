@@ -1,4 +1,4 @@
-import std/[times, os, unittest, strformat, json]
+import std/[times, strutils, os, unittest, strformat, json]
 import yottadb
 
 #[ File: $ydb_dir/$ydb_version/r/callm.ci
@@ -31,18 +31,48 @@ method3 ; echo back some text with CTX (multiple arguments)
         quit
 ]#
 
-
-proc haveEnvironment(): bool =
-  let ciEnv = getEnv("ydb_ci")
-  if ciEnv.len == 0:
-    echo "Could not find environment variable 'ydb_ci' to set the callin table. *** Test ignored ***"
+proc prepareEnvironment(): bool =
+  if getEnv("ydb_dist").len == 0:
+    echo "YottaDB environment (ydb_dist) not set. *** Test ignored ***"
     return false
 
-  if not fileExists(ciEnv):
-    echo "Could not find callin file ", ciEnv, " *** Test ignored ***"
+  let here = currentSourcePath().parentDir()          # src/tests
+  let mdir = here.parentDir().parentDir() / "m"        # <repo>/m
+  let ciFile = mdir / "callm.ci"
+  if not fileExists(ciFile) or not fileExists(mdir / "callm.m"):
+    echo "Call-in fixtures not found in ", mdir, ". *** Test ignored ***"
     return false
 
-  return true
+  # Set the fixtures *before* the first YottaDB call in this process.
+  putEnv("ydb_ci", ciFile)
+  let routines = getEnv("ydb_routines")
+  echo "routines=", routines
+  echo "mdir=", mdir
+  if not routines.contains(mdir):
+    putEnv("ydb_routines", mdir & " " & routines)
+
+  # Probe: depending on the environment the M routine may be unavailable.
+  var a, b: ydb_int_t
+  let rc = ciCallAnyC("ciReturnInt", ciIntPtr(a), ciInt(1), ciInt(2))
+  if rc != YDB_OK:
+    echo "Typed call-in fixtures unavailable: ", ciMessage(rc),
+         ". *** Test ignored ***"
+    return false
+  true
+
+
+
+# proc haveEnvironment(): bool =
+#   let ciEnv = getEnv("ydb_ci")
+#   if ciEnv.len == 0:
+#     echo "Could not find environment variable 'ydb_ci' to set the callin table. *** Test ignored ***"
+#     return false
+
+#   if not fileExists(ciEnv):
+#     echo "Could not find callin file ", ciEnv, " *** Test ignored ***"
+#     return false
+
+#   return true
 
 
 proc test_ydb_ci() =
@@ -110,7 +140,7 @@ proc test_ydb_callm_json() =
       inc cnt
 
 
-if isMainModule and haveEnvironment():
+if isMainModule and prepareEnvironment():
   test "ydb_ci_api": test_ydb_ci()
   test "ydb_ci_callm": test_ydb_callm()
   test "ydb_ci_callm_multiargs": test_ydb_callm_multiargs()

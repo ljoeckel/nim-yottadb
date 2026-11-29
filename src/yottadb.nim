@@ -3,6 +3,7 @@ import std/[options]
 import libs/libydb
 import libs/ydbtypes
 import libs/ydbimpl
+import libs/ydbci
 import libs/dsl
 import libs/bingoser
 import dbstats
@@ -13,6 +14,7 @@ import zstd/compress as zstdenc   # aliased: proc `zstd` below would shadow the 
 export libydb
 export ydbtypes
 export ydbimpl
+export ydbci
 export dsl
 export bingoser
 export dbstats

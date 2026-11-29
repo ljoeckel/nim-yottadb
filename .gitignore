@@ -8,6 +8,7 @@ images/
 images_fromdb/
 m/bidwars
 m/bidwarsApi
+m/*.o
 nimblecache/
 nimble.develop
 nimble.paths
@@ -42,6 +43,7 @@ src/serialization/binser_test
 src/serialization/clientser
 src/tests/binary
 src/tests/callin
+src/tests/callin_types
 src/tests/Data
 src/tests/delete
 src/tests/Delexcl

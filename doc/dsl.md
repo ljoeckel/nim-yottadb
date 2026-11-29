@@ -471,3 +471,10 @@ CTX("commodities","current_initial")="13,794 USD"
 CTX("total","RegTMargin")="896,255 USD"
 CTX("total","current_initial")="468,562 USD"
 ```
+
+`CallM` always exchanges strings through `CTX`/`RESULT`. 
+For typed call-ins
+(`ydb_int_t` … `ydb_double_t`, `ydb_char_t*`, `ydb_string_t*`,
+`ydb_buffer_t*`, `I`/`O`/`IO`, return values) use `ciCallAnyC` / `ciCallC` and
+the `ci*` constructors. See [callin_interface.md](callin_interface.md) and
+`src/tests/callin_types.nim`.
