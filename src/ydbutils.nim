@@ -2,6 +2,56 @@ import std/[strutils, os, osproc, posix, streams, strformat, tables, times, math
 import yottadb
 
 # -----------------------
+# Generic functions
+# -----------------------
+func getDuration*(microseconds: int): (int, string) =
+  if microseconds >= 1000: # 1ms
+    return (microseconds div 1000, "ms.")
+  else:
+    return (microseconds, "µs.")
+
+func getDuration*(stats: DBStats): (int, string) =
+  getDuration(stats.duration)
+
+# timed: templates
+template timed_execute(body: untyped): auto =
+  let t1 = getTime()
+  body
+  (getTime() - t1).inMicroseconds
+
+template timed*(body: untyped) =
+  var micros = timed_execute: body
+  echo getDuration(micros)
+
+template timed*(info: string, body: untyped) =
+  let micros = timed_execute: body
+  echo getDuration(micros)
+
+template timed_ms*(body: untyped): auto =
+  let micros = timed_execute: body
+  micros div 1000
+
+template timed_rc*(body: untyped): auto =
+  ## Measure the execution time of the given body and return the body return code and the duration in ms.
+  #[
+    let (ms, fibresult) = timed:
+      let fib = rand(30..44)
+      fibonacci_recursive(fib) # do some cpu intense work
+    echo "time used:", ms, " finonacci:", fibresult)
+  ]#
+  let t1 = getTime()
+  let rc = body
+  let durationMs = (getTime() - t1).inMilliseconds
+  (ms: durationMs, rc: rc)
+
+template timed_rc*(info: string, body: untyped) =
+  var ms: int64
+  var rc: int
+  (ms, rc) = timed_rc: body
+  echo $info & ": ", ms," ms, rc:", rc
+
+
+# -----------------------
 # Yotta related functions 
 # -----------------------
 
@@ -41,6 +91,31 @@ proc getGlobals*(): seq[string] =
     discard waitForExit(p)  # Wait until process finishes
 
 
+proc countKeys*(gbl: string): DBStats =
+    let global = if gbl.startsWith("^"): gbl else: "^" & gbl
+    result.global = global
+    let duration = timed_execute:
+        for cnt in OrderItr @global.count:
+            result.orderCnt = cnt
+    result.duration = duration
+
+proc countGlobalDetail*(gbl: string): DBStats =
+    let global = if gbl.startsWith("^"): gbl else: "^" & gbl
+    result.global = global
+    let duration = timed_execute:
+        for cnt in OrderItr @global.count:
+            result.orderCnt = cnt
+
+        for key, value in QueryItr @global.kv:
+            inc result.querycnt
+            inc(result.keylen, key.len)
+            inc(result.valuelen, value.len)
+            result.minkey = min(result.minkey, key.len)
+            result.minvalue = min(result.minvalue, value.len)
+            result.maxkey = max(result.maxkey, key.len)
+            result.maxvalue = max(result.maxvalue, value.len)
+    result.duration = duration
+
 proc getLocksFromYottaDb*(all: bool = false): seq[string] =
   # Show real locks on db with 'lke show'
   var jobKey = initYdbKey("$JOB")
@@ -68,53 +143,6 @@ proc isLocked*(Lock: string): bool =
 
 proc isLocked*(Lock: int | float): bool =
   isLocked($Lock)
-
-
-# -----------------------
-# Generic functions 
-# -----------------------
-func getDuration(microseconds: int): string =
-  if microseconds >= 1000: # 1ms
-    return $(microseconds div 1000) & " ms."
-  else:
-    return $microseconds & " µs."
-
-# timed: templates
-template timed_execute(body: untyped): auto =
-  let t1 = getTime()
-  body
-  (getTime() - t1).inMicroseconds
-
-template timed*(body: untyped) =
-  var micros = timed_execute: body
-  echo getDuration(micros)
-
-template timed*(info: string, body: untyped) =
-  let micros = timed_execute: body
-  echo getDuration(micros)
-
-template timed_ms*(body: untyped): auto =
-  let micros = timed_execute: body
-  micros div 1000
-
-template timed_rc*(body: untyped): auto =
-  ## Measure the execution time of the given body and return the body return code and the duration in ms.
-  #[
-    let (ms, fibresult) = timed:
-      let fib = rand(30..44)
-      fibonacci_recursive(fib) # do some cpu intense work
-    echo "time used:", ms, " finonacci:", fibresult)
-  ]#
-  let t1 = getTime()
-  let rc = body
-  let durationMs = (getTime() - t1).inMilliseconds
-  (ms: durationMs, rc: rc)
-
-template timed_rc*(info: string, body: untyped) =
-  var ms: int64
-  var rc: int
-  (ms, rc) = timed_rc: body
-  echo $info & ": ", ms," ms, rc:", rc
 
 
 # nimSleep

@@ -1,4 +1,5 @@
 import libydb
+import std/strformat
 
 const
     YDB_OK* = 0
@@ -38,6 +39,18 @@ type
   TpRollback* = object of CatchableError
 
   Subscripts* = seq[string]
+
+  DBStats* = object
+    global*: string
+    ordercnt*: int
+    querycnt*: int
+    keylen*: int
+    valuelen*: int
+    minkey*: int = 999
+    minvalue*: int = 999
+    maxkey*: int
+    maxvalue*: int
+    duration*: int # duration in micro seconds
 
   YdbVar* = object 
     prefix*: string
@@ -86,6 +99,12 @@ const
   YDB_KEY_INITIAL_CAP* = 32
   ## Initial byte capacity of the name/subscript buffers of a `YdbKey`.
 
+proc hrTime*(stats: DBStats): string =
+    ## Human Readable Time nnnn ms. / nnnn µs.
+    if stats.duration > 1000:
+        result = fmt"{(stats.duration / 1000).int} ms."
+    else:
+        result = fmt"{stats.duration} µs."
 
 proc rebuildCbufs(k: var YdbKey) =
   ## Recreate the cached `ydb_buffer_t` views after the buffers moved.
