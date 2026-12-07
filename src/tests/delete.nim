@@ -26,7 +26,7 @@ proc testKill1() =
   Killnode: ^hello(idStr)
   assert Data(^hello(idStr)) == YDB_DATA_UNDEF
   
-  let idSub:Subscripts = @["a", "1"]
+  let idSub = @["a", "1"]
   Killnode: ^hello(idSub)
   assert Data(^hello(idSub)) == YDB_DATA_UNDEF
 
@@ -60,7 +60,7 @@ proc testKill2() =
     Killnode: ^tmp2(i)
 
   let ids = "1012"
-  let sub: Subscripts = @["1014"]
+  let sub = @["1014"]
   Killnode:
     ^tmp2("1011")
     ^tmp2(ids)

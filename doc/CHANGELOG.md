@@ -13,6 +13,10 @@
   - input (`I`), output (`O`), input/output (`IO`) parameters and return values
 - Supports `ydb_ci`, `ydb_ci_t`, `ydb_cip` and `ydb_cip_t`, including cached
   `ci_name_descriptor` handles.
+- The underlying C bindings were added to `src/libs/libydb.nim`
+  (`ydb_ci*`, `ydb_cip*`, `ydb_ci_tab_open/switch`, `ydb_ci_get_info`,
+  `gparam_list`, `ci_name_descriptor`, `ydb_call_variadic_plist_func`,
+  `ydb_zstatus`); `ydbci` is exported from `yottadb`.
 - Added call-in table management and introspection:
   `ydb_ci_tab_open`, `ydb_ci_tab_switch`, `ydb_ci_get_info`.
 - Added typed argument constructors (`ciInt`, `ciUint`, `ciLong`, `ciUlong`,
@@ -40,8 +44,23 @@
   `@gbl(1) = value` in addition to `@gbl = value`.
 - Exported string decompression helpers `decompressGzip`, `decompressZlib`,
   `decompressLz4` and `decompressZstd`.
+- `OrderItr` distinguishes start points from nodes: a literal subscript is the
+  start point of the traversal (`OrderItr ^LL("HAUS")` continues with `LAND`,
+  `ORT`), a subscript taken from a variable addresses a node whose children are
+  iterated (`OrderItr ^LL(house)` -> `ELEKTRIK`, ...). With two or more
+  subscripts the last one is the start point (`^LL(house, "F")`).
 - Removed the unused `BROTLI` postfix entries (supported compression postfixes
   remain `.gzip`, `.zlib`, `.lz4`, `.zstd`).
+
+### Database statistics and timing
+
+- `DBStats` is now declared in `ydbtypes` (exported via `yottadb`) together with
+  `hrTime(DBStats)`; `ydbutils.countKeys` and `ydbutils.countGlobalDetail`
+  collect order/query counts, key and value length (total, min, max) and the
+  duration of a global.
+- The `ydbutils` timing helpers are exported: `getDuration` (now returns a
+  `(value, unit)` tuple and has a `DBStats` overload), `timed`, `timed_ms` and
+  `timed_rc`.
 
 ### Benchmarks
 
@@ -82,6 +101,9 @@
 - Added `src/tests/callin_types` and `m/*.o` to `.gitignore`.
 - `src/examples/sayHello.nim` simplified to focus on `Set:`/`Get` and the
   `ydb:` block.
+- Added the `src/examples/geo.nim` example: `OrderItr` over a global of
+  countries and cities, including start-point traversal.
+- Refreshed `README.md` for the `ydb:` block and the `OrderItr` iterators.
 - Documented the typed Call-In API in `doc/callin_interface.md`,
   `doc/user_guide.md` and `doc/dsl.md`.
 - Updated `bash/create_db.sh` (journaling disabled for the local test

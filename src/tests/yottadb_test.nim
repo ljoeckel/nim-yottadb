@@ -171,7 +171,7 @@ proc testNextNodeIterator() =
     @["123", "123"], @["123", "123", "4711", "i"], @["123", "f"], @["123", "i", "4711"], @["123", "s"], @["4711", "i"]
   ]
   var dbdata: seq[Subscripts]
-  let start: Subscripts = @[""]
+  let start = @[""]
   for subs in QueryItr ^X(start).keys:
     dbdata.add(subs)
   assert dbdata == refdata

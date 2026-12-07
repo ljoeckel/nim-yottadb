@@ -42,7 +42,7 @@ proc stringAndSequence() =
 
 proc setNextPrevTest() =
   let (id1, id2, id3) = ("users", "43", "name")
-  var sub0:Subscripts = @["users", "46", "name"]
+  var sub0 = @["users", "46", "name"]
   Set:
     ^test("users", "42", "name") = "Alice"
     ^test(id1, id2, id3) = "Bob"

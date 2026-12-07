@@ -401,7 +401,14 @@ while gbl.len > 0:
 ## 12. `Order` / `OrderItr` — traverse subscripts
 
 `Order` returns the **next subscript** at the last given level (a plain string
-like `"HAUS"`); `OrderItr` is its iterator form.
+like `"HAUS"`). `OrderItr` is its iterator form. The last subscript is either
+the start point of the traversal or the node to descend into:
+
+- `OrderItr ^LL` — the first subscript level (`HAUS`, `LAND`, `ORT`)
+- `OrderItr ^LL("HAUS")` — the first level **after** `"HAUS"` (`LAND`, `ORT`);
+  a literal subscript is a start point (`$ORDER` semantics)
+- `OrderItr ^LL(node)` — the children of the node held in a variable
+- `OrderItr ^LL(node, "F")` — the children of `node` after `"F"`
 
 | Postfix | Result |
 |---------|--------|
@@ -421,6 +428,16 @@ echo Order ^LL("LAND").reverse  # HAUS
 for key in OrderItr ^LL:
     echo key                    # HAUS, LAND, ORT
 
+for key in OrderItr ^LL("HAUS"):
+    echo key                    # LAND, ORT  (literal = start point)
+
+var house = "HAUS"
+for key in OrderItr ^LL(house):
+    echo key                    # ELEKTRIK, FLAECHEN, HEIZUNG  (node -> children)
+
+for key in OrderItr ^LL(house, "F"):
+    echo key                    # FLAECHEN, HEIZUNG
+
 for key in OrderItr ^LL("HAUS", "").key:
     echo key                    # ^LL(HAUS,ELEKTRIK), ...
 
@@ -434,8 +451,9 @@ for key, value in OrderItr ^LL("HAUS", "ELEKTRIK", "DOSEN", "").kv:
     echo key, "=", value
 ```
 
-> Use an empty trailing subscript (`""`) with `OrderItr` to iterate over the
-> children of a node. `Order .key` is **not** available for `Query`.
+> A literal subscript is the start point of the traversal (`$ORDER`), a subscript
+> taken from a variable addresses a node and iterates its children. `Order .key`
+> is **not** available for `Query`.
 
 ---
 
@@ -601,7 +619,7 @@ discard ydb_increment(key, 1)
 ydb_delete(key, YDB_DEL_NODE)
 ```
 
-`initYdbKey` accepts subscripts as strings (or one `Subscripts` sequence).
+`initYdbKey` accepts subscripts as strings (or one `seq[string]` sequence).
 For numeric or other values, convert them to strings, or use the `setSub` /
 `addSub` helpers, which also accept integers, floats and booleans. The
 `YdbKey` accessors include `setName`, `setSub`, `addSub`, `delSub`,
@@ -627,7 +645,7 @@ directly.
 | `ydb_tp_mt(callback, param, transid)` | Run a multi-threaded transaction callback. |
 | `ydbMessage(status)` | Format a YottaDB status code as a message. |
 
-For `ydb_lock`, each entry in `keys` is a `Subscripts` sequence whose first
+For `ydb_lock`, each entry in `keys` is a `seq[string]` whose first
 element is the variable name, followed by its subscripts. An empty `keys`
 sequence releases all locks. At most `YDB_MAX_NAMES` (35) locks can be
 requested together.

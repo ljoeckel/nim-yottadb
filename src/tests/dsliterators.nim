@@ -165,6 +165,20 @@ proc testOrderItrChildren() =
     subs.add s
   assert subs == @["1"]
 
+  # a subscript coming from a variable addresses the node: its children are
+  # iterated, exactly like the explicit trailing ""
+  let one = 1
+  var implicitSubs: seq[string]
+  for s in OrderItr ^hello(one):
+    implicitSubs.add s
+  assert implicitSubs == @["1"]
+
+  # a literal subscript stays the start point of the traversal
+  var nextSubs: seq[string]
+  for s in OrderItr ^hello(1):
+    nextSubs.add s
+  assert nextSubs == @["2", "3", "4", "5", "6", "7", "8", "9"]
+
   var keys: seq[string]
   for k in OrderItr ^hello(1, "").key:
     keys.add k
@@ -261,10 +275,26 @@ proc testIndirection() =
     inc cnt
   assert cnt == 1
 
+  # a literal subscript is the start point of the traversal
   cnt = 0
   for s in OrderItr @gblname(5):
     inc cnt
   assert cnt == 4
+
+  # a subscript from a variable addresses the node: iterate its children
+  let one = 1
+  cnt = 0
+  for s in OrderItr @gblname(one):
+    assert s == "1"
+    inc cnt
+  assert cnt == 1
+
+  # two subscripts: the last (literal) one is the start point inside ^hello(1)
+  cnt = 0
+  for s in OrderItr @gblname(1, "0"):
+    assert s == "1"
+    inc cnt
+  assert cnt == 1
 
 
 when isMainModule:

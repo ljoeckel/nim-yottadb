@@ -1,6 +1,7 @@
 import std/[strutils, os, osproc, posix, streams, strformat, tables, times, math]
 import yottadb
 
+
 # -----------------------
 # Generic functions
 # -----------------------
@@ -9,9 +10,6 @@ func getDuration*(microseconds: int): (int, string) =
     return (microseconds div 1000, "ms.")
   else:
     return (microseconds, "µs.")
-
-func getDuration*(stats: DBStats): (int, string) =
-  getDuration(stats.duration)
 
 # timed: templates
 template timed_execute(body: untyped): auto =
@@ -90,31 +88,6 @@ proc getGlobals*(): seq[string] =
 
     discard waitForExit(p)  # Wait until process finishes
 
-
-proc countKeys*(gbl: string): DBStats =
-    let global = if gbl.startsWith("^"): gbl else: "^" & gbl
-    result.global = global
-    let duration = timed_execute:
-        for cnt in OrderItr @global.count:
-            result.orderCnt = cnt
-    result.duration = duration
-
-proc countGlobalDetail*(gbl: string): DBStats =
-    let global = if gbl.startsWith("^"): gbl else: "^" & gbl
-    result.global = global
-    let duration = timed_execute:
-        for cnt in OrderItr @global.count:
-            result.orderCnt = cnt
-
-        for key, value in QueryItr @global.kv:
-            inc result.querycnt
-            inc(result.keylen, key.len)
-            inc(result.valuelen, value.len)
-            result.minkey = min(result.minkey, key.len)
-            result.minvalue = min(result.minvalue, value.len)
-            result.maxkey = max(result.maxkey, key.len)
-            result.maxvalue = max(result.maxvalue, value.len)
-    result.duration = duration
 
 proc getLocksFromYottaDb*(all: bool = false): seq[string] =
   # Show real locks on db with 'lke show'
@@ -295,3 +268,37 @@ func hrb*(bytes: int): string =
     elif bytes < 1024^3: return fmt"{(bytes / 1024^2):.3f} M"
     elif bytes < 1024^4: return fmt"{(bytes / 1024^3):.3f} G"
     elif bytes < 1024^5: return fmt"{(bytes / 1024^4):.3f} T"
+
+
+func getDuration*(stats: DBStats): (int, string) =
+  getDuration(stats.duration)
+
+proc countKeys*(gbl: string): DBStats =
+    let global = if gbl.startsWith("^"): gbl else: "^" & gbl
+    result.global = global
+    let duration = timed_execute:
+        for cnt in OrderItr @global.count:
+            result.orderCnt = cnt
+    result.duration = duration
+
+proc countGlobalDetail*(gbl: string): DBStats =
+    let global = if gbl.startsWith("^"): gbl else: "^" & gbl
+    result.global = global
+    let duration = timed_execute:
+        for cnt in OrderItr @global.count:
+            result.orderCnt = cnt
+
+        for key, value in QueryItr @global.kv:
+            inc result.querycnt
+            inc(result.keylen, key.len)
+            inc(result.valuelen, value.len)
+            result.minkey = min(result.minkey, key.len)
+            result.minvalue = min(result.minvalue, value.len)
+            result.maxkey = max(result.maxkey, key.len)
+            result.maxvalue = max(result.maxvalue, value.len)
+    result.duration = duration
+
+
+if isMainModule:
+    let info = countGlobalDetail("^City")
+    echo info

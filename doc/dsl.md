@@ -251,6 +251,27 @@ for key in OrderItr ^LL:
   # LAND
   # ORT
 
+# a literal subscript is the start point of the traversal
+for key in OrderItr ^LL("HAUS"):
+  echo key
+  # LAND
+  # ORT
+
+# a subscript from a variable addresses a node: its children are iterated
+var house = "HAUS"
+for key in OrderItr ^LL(house):
+  echo key
+  # ELEKTRIK
+  # FLAECHEN
+  # HEIZUNG
+
+# two subscripts: the last (literal) one is the start point
+for key in OrderItr ^LL(house,"F"):
+  echo key
+  # FLAECHEN
+  # HEIZUNG
+
+# an explicit trailing "" iterates the children from the beginning
 for key in OrderItr ^LL("HAUS",""):
   echo key
   # ELEKTRIK

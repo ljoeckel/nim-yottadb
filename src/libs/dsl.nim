@@ -1709,11 +1709,44 @@ macro Order*(body: untyped): untyped =
     let (apiName, reverse) = getApiName("Order", args)
     newCall(ident(apiName), newLit(reverse), buildYdbVar(args))
 
+func isLiteralSubscript(node: NimNode): bool =
+    ## `true` for a subscript written as a literal in the DSL: `"M"`, `4711`,
+    ## `1.5`. Numbers arrive as `$(4711)` from `transformCallNode`, variables and
+    ## other expressions stay calls/idents.
+    case node.kind
+    of nnkStrLit, nnkRStrLit, nnkIntLit, nnkFloatLit, nnkCharLit:
+        true
+    of nnkCall:
+        node.len == 2 and node[0].kind in {nnkIdent, nnkSym} and
+            node[0].strVal == "$" and
+            node[1].kind in {nnkStrLit, nnkRStrLit, nnkIntLit, nnkFloatLit, nnkCharLit}
+    else:
+        false
+
+func subscriptList(ydbvar: NimNode): NimNode =
+    ## The `@[..]` subscript list of a `YdbVar(...)` object constructor.
+    if ydbvar.kind != nnkObjConstr: return nil
+    for i in 0 ..< ydbvar.len:
+        if ydbvar[i].kind == nnkExprColonExpr and ydbvar[i][0].strVal == "subscripts":
+            return ydbvar[i][1][1]
+    nil
+
 macro OrderItr*(body: untyped): untyped =
     var args: seq[NimNode]
     transform(body, args)
     let (apiName, reverse) = getApiName("OrderItr", args)
-    newCall(ident(apiName), newLit(reverse), buildYdbVar(args))
+    var ydbvar = buildYdbVar(args)
+    # A literal subscript is the *start point* of the traversal (`$ORDER`), a
+    # subscript that comes from a variable/expression addresses a node, whose
+    # children are iterated (implicit trailing ""):
+    #   OrderItr ^GEO              -> first level, from the beginning
+    #   OrderItr ^GEO("U")         -> first level, after "U"
+    #   OrderItr ^GEO(country)     -> children of ^GEO(country)
+    #   OrderItr ^GEO(country,"M") -> children of ^GEO(country) after "M"
+    let subs = subscriptList(ydbvar)
+    if subs != nil and subs.len > 0 and not isLiteralSubscript(subs[^1]):
+        subs.add(newLit(EMPTY_STRING))
+    newCall(ident(apiName), newLit(reverse), ydbvar)
 
 
 #================

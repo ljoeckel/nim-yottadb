@@ -34,19 +34,35 @@ The nim-yottadb implementation delievers the following features:
 - [DSL](doc/user_guide.md) (Domain Specific Language to simplify coding)
 - Iterators for 'Query' and 'Order'
 - Indirection with @
-- YdbVar with $ and [] operator
+- Database globals as ordinary values
+
 ```nim
 # Indirection
 for node in QueryItr ^GEO:
     let value = Get @node
-    
-# YdbVar
-for i in 0..MAX:
-    var v = newYdbVar("^Geo", @["Country", "zip", i])
-    # update db with new value
-    v[] = "New " & v.value
-    let val = $v # -> "New 0"
+
+for country in OrderItr ^GEO:
+    for city in OrderItr ^GEO(country):
+        echo country," ",city
 ```
+
+#`ydb:` — globals as ordinary values
+A `ydb:` block rewrites `^Global(subscripts)` and `@indirection` at compile
+time into their `Get` / `Set` forms, so a node can be used like a normal Nim
+value:
+
+```nim
+ydb:
+  ^Customer(4711, "name") = "Lothar"
+  ^Customer(4711, "count") = "1"
+  let v = ^Customer(4711, "name") & "," & ^Customer(4711, "count")
+  assert v == "Lothar,1"
+
+  # postfixes keep working on reads
+  let count = ^Customer(4711, "count").int
+  assert count == 1
+```
+
 All API-Calls are available in a single- or multi-threaded version and ara automatically selected via the **when compileOption("threads")**
 
 ### No Maximum Record size

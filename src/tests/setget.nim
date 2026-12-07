@@ -56,7 +56,7 @@ proc testSubscriptForms() =
   let s = "str"
   let d = 99
   let x = "xx"
-  let subs: Subscripts = @["a", "b"]
+  let subs = @["a", "b"]
   let iseq = @[1, 2]
 
   Set:

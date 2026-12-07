@@ -71,7 +71,7 @@ Set:
     ^LL("LAND")=""
     ^LL("ORT")=""
 
-proc traverse(start: Subscripts = @[]) =
+proc traverse(start: seq[string] = @[]) =
     echo "Traverse tree from ": start
     var rc: int
     var nodeData = start
