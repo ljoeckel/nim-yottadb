@@ -65,6 +65,18 @@ type
     ## Inclusive lower bound of the range.
     rangeHigh*: string
     ## Inclusive upper bound of the range.
+    hasFilter*: bool
+    ## `true` when a traversal keeps only keys matching `pattern`
+    ## (an `rx".."` subscript).
+    pattern*: string
+    ## Regular expression of an `rx".."` subscript filter.
+    filterLevel*: int
+    ## Subscript level the filter and the range apply to (resolved at compile
+    ## time, because it depends on whether a subscript is a start point).
+    autoChildren*: bool
+    ## `true` when the last subscript is a literal that may address a node: the
+    ## iterator then walks that node's children instead of continuing the level
+    ## after the key.
 
   YdbKey* = object
     ## Reusable key: variable name plus subscripts, without per-call allocation.

@@ -44,11 +44,10 @@
   `@gbl(1) = value` in addition to `@gbl = value`.
 - Exported string decompression helpers `decompressGzip`, `decompressZlib`,
   `decompressLz4` and `decompressZstd`.
-- `OrderItr` distinguishes start points from nodes: a literal subscript is the
-  start point of the traversal (`OrderItr ^LL("HAUS")` continues with `LAND`,
-  `ORT`), a subscript taken from a variable addresses a node whose children are
-  iterated (`OrderItr ^LL(house)` -> `ELEKTRIK`, ...). With two or more
-  subscripts the last one is the start point (`^LL(house, "F")`).
+- `OrderItr` distinguishes start points from nodes: a subscript that addresses an
+  existing node iterates its children (`OrderItr ^LL("HAUS")` and
+  `OrderItr ^LL(house)` -> `ELEKTRIK`, ...), a key without children stays the
+  start point of its level (`^LL(house, "F")` continues with `FLAECHEN`).
 - Removed the unused `BROTLI` postfix entries (supported compression postfixes
   remain `.gzip`, `.zlib`, `.lz4`, `.zstd`).
 

@@ -73,3 +73,21 @@ if isMainModule:
         # Both '..' and '->' may be used
         for city in OrderItr ^City(country, "X"->"Zz"):
             echo "  ", city
+
+    # `rx".."` filters the walked keys with a regular expression. A literal
+    # subscript addresses the node, so the cities of DEU are walked.
+    echo "Cities of DEU matching /(hausen|bad|tal|furt)$/"
+    for city in OrderItr ^City("DEU", rx"(hausen|bad|tal|furt)$"):
+        echo "  ", city
+
+    for cnt in OrderItr ^City("DEU").count:
+        echo "Have ", cnt, " cities in DEU"
+    
+    echo "In Range Im->Isz"
+    for city in OrderItr ^City("DEU", "Im" -> "Isz"):
+        echo "  ", city
+
+    echo "In Range Im->Isz, rx'(heim|Süd|burg)$'"
+    for city in OrderItr ^City("DEU", "Im" -> "Isz", rx"(heim|Süd|burg)$"):
+        echo "  ", city
+

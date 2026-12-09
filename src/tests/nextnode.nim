@@ -169,9 +169,97 @@ proc ranges() =
     got.add k
   assert got == @["9", "10", "11"], $got
 
+proc filters() =
+  # `rx".."` keeps only the keys matching the regular expression
+  Kill:
+    ^flt
+    ^flt2
+  Set:
+    ^flt("Berlin") = "1"
+    ^flt("Bremen") = "2"
+    ^flt("Hamburg") = "3"
+    ^flt("München") = "4"
+    ^flt2("c1", "Berlin") = "1"
+    ^flt2("c1", "Bremen") = "1"
+    ^flt2("c1", "Hamburg") = "1"
+
+  var got: seq[string]
+  for city in OrderItr ^flt(rx"^B"):
+    got.add city
+  assert got == @["Berlin", "Bremen"], $got
+
+  got.setLen(0)
+  for city in OrderItr ^flt(rx"^B").reverse:
+    got.add city
+  assert got == @["Bremen", "Berlin"], $got
+
+  # filter and range combined (rex".." works as well)
+  got.setLen(0)
+  for city in OrderItr ^flt("B" -> "M", rex"mm|mb"):
+    got.add city
+  assert got == @["Hamburg"], $got
+
+  # single step: first key of the range that matches
+  assert (Order ^flt(rx"^B")) == "Berlin", Order ^flt(rx"^B")
+  assert (Order ^flt(rx"^B").reverse) == "Bremen"
+  assert (Order ^flt(rx"^X")) == ""
+  assert (Order ^flt(rx"^B").count) == 2
+
+  # node traversal
+  got.setLen(0)
+  for subs in QueryItr ^flt(rx"^B").keys:
+    got.add subs[0]
+  assert got == @["Berlin", "Bremen"], $got
+  assert (Query ^flt(rx"^B").keys) == @["Berlin"]
+  assert (Query ^flt(rx"^B").count) == 2
+
+  # filter on an inner level (an explicit "" walks the children of ^flt2("c1"))
+  got.setLen(0)
+  for city in OrderItr ^flt2("c1", "", rx"^B"):
+    got.add city
+  assert got == @["Berlin", "Bremen"], $got
+
+proc autoChildren() =
+  # a literal subscript that addresses a node iterates its children
+  Kill: ^ac
+  Set:
+    ^ac("c1", "B") = "1"
+    ^ac("c1", "C") = "1"
+    ^ac("c2", "B") = "1"
+
+  var got: seq[string]
+  for k in OrderItr ^ac("c1"):
+    got.add k
+  assert got == @["B", "C"], $got
+
+  got.setLen(0)
+  for k in OrderItr ^ac("c1").reverse:
+    got.add k
+  assert got == @["C", "B"], $got
+
+  got.setLen(0)
+  for subs in OrderItr ^ac("c1").keys:
+    got.add subs[1]
+  assert got == @["B", "C"], $got
+  for c in OrderItr ^ac("c1").count:
+    assert c == 2
+
+  # a literal that does not address a node stays the start point
+  got.setLen(0)
+  for k in OrderItr ^ac:
+    got.add k
+  assert got == @["c1", "c2"], $got
+
+  got.setLen(0)
+  for k in OrderItr ^ac("c1x"):
+    got.add k
+  assert got == @["c2"], $got
+
 if isMainModule:
     test "setup": setup()
     test "stringAndSequence": stringAndSequence()
     test "setNextPrev": setNextPrevTest()
     test "readnext": readnext()
     test "ranges": ranges()
+    test "filters": filters()
+    test "autoChildren": autoChildren()

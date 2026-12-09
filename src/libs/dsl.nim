@@ -9,6 +9,7 @@ import libs/libydb
 import zippy
 import lz4
 import zstd/decompress
+import regex as regexlib
 
 when compileOption("profiler"):
   import std/nimprof
@@ -1494,6 +1495,19 @@ proc rangeStopAt(v: YdbVar; reverse: static bool): string =
   if rc == YDB_OK: nxt else: ""
 
 # --------------------
+# Regular expression filters (`rx".."`)
+# --------------------
+# `^G(k, rx"^F")` walks the children of `^G(k)` and keeps the keys matching the
+# pattern. The expression is compiled once per traversal, the keys are matched in
+# Nim - YottaDB itself has no regular expressions.
+
+func filterLevel(v: YdbVar): int {.inline.} =
+  ## Subscript level the range and the `rx".."` filter apply to; the macros
+  ## resolve it at compile time (it depends on whether a subscript is a start
+  ## point or addresses a node).
+  if v.hasFilter: v.filterLevel else: rangeLevel(v)
+
+# --------------------
 # Query Iterators
 # --------------------
 # `cur` is a reusable key cursor: `ydb_node_next` / `ydb_node_previous`
@@ -1501,13 +1515,18 @@ proc rangeStopAt(v: YdbVar; reverse: static bool): string =
 template walkNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
   let v = resolveVar(ydbvar)
   var cur {.inject.} = initYdbKey(v.name, v.subscripts)
-  let level = rangeLevel(v)
+  let level = filterLevel(v)
   if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
   let stopAt = rangeStopAt(v, reverse)
+  var matcher: regexlib.Regex2
+  if v.hasFilter: matcher = regexlib.re2(v.pattern)
+  var started = false
   template outOfRange(): bool =
     v.hasRange and cur.nsubs > level and cur.subscript(level) == stopAt
-  var started = false
-  template step(): int =
+  template filtered(): bool =
+    v.hasFilter and cur.nsubs > level and
+      not regexlib.contains(cur.subscript(level), matcher)
+  template rawStep(): int =
     # A range includes its start key, which `ydb_node_next` would skip.
     if v.hasRange and not started:
       started = true
@@ -1515,8 +1534,18 @@ template walkNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
       else: (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
     else:
       (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
+  template step(): int =
+    # Skip nodes outside the range and nodes the filter rejects.
+    block:
+      var rc = rawStep()
+      while rc == YDB_OK and (outOfRange() or filtered()):
+        if outOfRange():
+          rc = YDB_ERR_NODEEND
+          break
+        rc = rawStep()
+      rc
   var rc {.inject.} = step()
-  while rc == YDB_OK and not outOfRange():
+  while rc == YDB_OK:
     body
     rc = step()
 
@@ -1557,10 +1586,16 @@ template walkOrderNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
   var cur {.inject.} = initYdbKey(v.name, v.subscripts)
   let level = rangeLevel(v)
   if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
+  elif v.autoChildren and ydb_data(cur) >= 10:
+    # The literal subscript addresses a node: walk its children. A key without
+    # children stays the start point of the level (`$ORDER` semantics).
+    cur.addSub(EMPTY_STRING)
   let stopAt = rangeStopAt(v, reverse)
+  var matcher: regexlib.Regex2
+  if v.hasFilter: matcher = regexlib.re2(v.pattern)
   var nextSub: string
   var started = false
-  template step(): int =
+  template rawStep(): int =
     # A range includes its start key, which `$ORDER` would skip.
     if v.hasRange and not started:
       started = true
@@ -1573,10 +1608,20 @@ template walkOrderNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
     else:
       (when reverse: ydb_subscript_previous(cur, nextSub)
        else: ydb_subscript_next(cur, nextSub))
+  template step(): int =
+    # Stop at the range end, skip keys the filter rejects.
+    block:
+      var rc = rawStep()
+      while rc == YDB_OK and ((v.hasRange and nextSub == stopAt) or
+                              (v.hasFilter and not regexlib.contains(nextSub, matcher))):
+        if v.hasRange and nextSub == stopAt:
+          rc = YDB_ERR_NODEEND
+          break
+        rc = rawStep()
+      rc
   while true:
     let rc = step()
     if rc != YDB_OK: break
-    if v.hasRange and nextSub == stopAt: break
     cur.key = nextSub
     body
 
@@ -1626,37 +1671,52 @@ type QueryType = enum
 template walkQ[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T =
     let v = resolveVar(ydbvar)
     var cur = initYdbKey(v.name, v.subscripts)
-    let level = rangeLevel(v)
+    let level = filterLevel(v)
     if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
     let stopAt = rangeStopAt(v, reverse)
+    var matcher: regexlib.Regex2
+    if v.hasFilter: matcher = regexlib.re2(v.pattern)
+    var started = false
     template outOfRange(): bool =
         v.hasRange and cur.nsubs > level and cur.subscript(level) == stopAt
-    var started = false
-    template step(): int =
+    template filtered(): bool =
+        v.hasFilter and cur.nsubs > level and
+            not regexlib.contains(cur.subscript(level), matcher)
+    template rawStep(): int =
         if v.hasRange and not started:
             started = true
             if ydb_data(cur) mod 10 == 1: YDB_OK
             else: (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
         else:
             (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
+    template step(): int =
+        # Skip nodes outside the range and nodes the filter rejects.
+        block:
+            var rc = rawStep()
+            while rc == YDB_OK and (outOfRange() or filtered()):
+                if outOfRange():
+                    rc = YDB_ERR_NODEEND
+                    break
+                rc = rawStep()
+            rc
     when qt == qtnext:
-        if step() == YDB_OK and not outOfRange(): keysToString(cur)
+        if step() == YDB_OK: keysToString(cur)
         else: EMPTY_STRING
     elif qt  == qtCount:
         var cnt = 0
-        while step() == YDB_OK and not outOfRange():
+        while step() == YDB_OK:
             inc cnt
         cnt
     elif qt == qtKeys:
-        if step() == YDB_OK and not outOfRange(): cur.toSeq()
+        if step() == YDB_OK: cur.toSeq()
         else: EMPTY_KEYS
     elif qt == qtKv:
-        if step() == YDB_OK and not outOfRange():
+        if step() == YDB_OK:
             (keysToString(cur), ydb_get(cur))
         else:
             (EMPTY_STRING, EMPTY_STRING)
     elif qt == qtValue:
-        if step() == YDB_OK and not outOfRange(): ydb_get(cur)
+        if step() == YDB_OK: ydb_get(cur)
         else: EMPTY_STRING
     else:
         default(T)
@@ -1673,9 +1733,11 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
     let level = rangeLevel(v)
     if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
     let stopAt = rangeStopAt(v, reverse)
+    var matcher: regexlib.Regex2
+    if v.hasFilter: matcher = regexlib.re2(v.pattern)
     var nextSub: string
     var started = false
-    template step(): int =
+    template rawStep(): int =
         # A range includes its start key, which `$ORDER` would skip.
         if v.hasRange and not started:
             started = true
@@ -1688,20 +1750,30 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
         else:
             (when reverse: ydb_subscript_previous(cur, nextSub)
              else: ydb_subscript_next(cur, nextSub))
-    template outOfRange(): bool = v.hasRange and nextSub == stopAt
+    template step(): int =
+        # Stop at the range end, skip keys the filter rejects.
+        block:
+            var rc = rawStep()
+            while rc == YDB_OK and ((v.hasRange and nextSub == stopAt) or
+                                    (v.hasFilter and not regexlib.contains(nextSub, matcher))):
+                if v.hasRange and nextSub == stopAt:
+                    rc = YDB_ERR_NODEEND
+                    break
+                rc = rawStep()
+            rc
     when qt == qtnext:
         let rc = step()
-        if rc == YDB_OK and not outOfRange(): nextSub
+        if rc == YDB_OK: nextSub
         else: EMPTY_STRING
     elif qt == qtCount:
-        while step() == YDB_OK and not outOfRange():
+        while step() == YDB_OK:
           inc result
           if subs.len > 0: subs[^1] = nextSub
           else: subs.add(nextSub)
         result
     elif qt == qtKeys:
         let rc = step()
-        if rc != YDB_OK or outOfRange(): return @[]
+        if rc != YDB_OK: return @[]
         if subs.len > 0:
             subs[^1] = nextSub
         else:
@@ -1709,7 +1781,7 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
         subs
     elif qt == qtKey:
         let rc = step()
-        if rc == YDB_OK and not outOfRange():
+        if rc == YDB_OK:
             if subs.len > 0:
               subs[^1] = nextSub
             else:
@@ -1719,7 +1791,7 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
             EMPTY_STRING
     elif qt == qtValue:
         let rc = step()
-        if rc != YDB_OK or outOfRange(): return EMPTY_STRING
+        if rc != YDB_OK: return EMPTY_STRING
         if subs.len > 0:
             subs[^1] = nextSub
         else:
@@ -1727,7 +1799,7 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
         ydb_get(cur)
     elif qt == qtKv:
         let rc = step()
-        if rc != YDB_OK or outOfRange(): return (EMPTY_STRING, EMPTY_STRING)
+        if rc != YDB_OK: return (EMPTY_STRING, EMPTY_STRING)
         if subs.len > 0:
             subs[^1] = nextSub
         else:
@@ -1805,7 +1877,7 @@ proc stripRange(node: NimNode; lastChild: bool; fromN, toN: var NimNode): NimNod
     for c in children: result.add(c)
 
 func rangeBound(node: NimNode): NimNode =
-    ## A range bound as runtime string: literals stay, expressions get `$`.
+    ## A range bound or pattern as runtime string: literals stay, else `$`.
     if node.kind in {nnkStrLit, nnkRStrLit, nnkTripleStrLit}: node
     else: newCall(ident"$", node)
 
@@ -1816,33 +1888,111 @@ proc withRange(ydbvar, fromN, toN: NimNode): NimNode =
     result.add(newTree(nnkExprColonExpr, ident"rangeLow", rangeBound(fromN)))
     result.add(newTree(nnkExprColonExpr, ident"rangeHigh", rangeBound(toN)))
 
+func isFilterNode(node: NimNode): bool {.inline.} =
+    ## A regular-expression subscript filter: `rx"^F"` (or `rex"^F"`). A custom
+    ## string literal parses as `nnkCallStrLit`, a plain call as `nnkCall`.
+    node.kind in {nnkCall, nnkCommand, nnkCallStrLit} and node.len == 2 and
+        node[0].kind in {nnkIdent, nnkSym} and node[0].strVal in ["rx", "rex"]
+
+proc stripFilter(node: NimNode; patternN: var NimNode): NimNode =
+    ## Remove an `rx".."` subscript and report the pattern through `patternN`
+    ## (nil when there is no filter). The filter belongs to the walked level, so
+    ## it must be the last subscript - or the one before a `from -> to` range.
+    if node.len == 0: return node
+    var children: seq[NimNode]
+    var changed = false
+    for i in 0 ..< node.len:
+        let child = node[i]
+        if isFilterNode(child):
+            if patternN != nil:
+                error("only one `rx\"..\"` filter per traversal is supported", child)
+            if i < node.len - 2 or (i == node.len - 2 and not isRangeNode(node[^1])):
+                error("`rx\"..\"` must be the last subscript, or the one before a " &
+                      "`from -> to` range", child)
+            patternN = child[1]
+            changed = true
+            continue
+        children.add(stripFilter(child, patternN))
+        if children[^1] != child: changed = true
+    if not changed: return node
+    result = copyNimNode(node)
+    for c in children: result.add(c)
+
+proc withFilter(ydbvar, patternN: NimNode; level: int): NimNode =
+    ## Attach an `rx".."` filter to the `YdbVar(...)` constructor.
+    result = ydbvar
+    result.add(newTree(nnkExprColonExpr, ident"hasFilter", newLit(true)))
+    result.add(newTree(nnkExprColonExpr, ident"pattern", rangeBound(patternN)))
+    result.add(newTree(nnkExprColonExpr, ident"filterLevel", newLit(level)))
+
+func filterLevelOf(ydbvar: NimNode; hasRange: bool): int =
+    ## The level an `rx".."` filter applies to, i.e. the level the traversal
+    ## walks: the range level, the level of a trailing start point (a literal,
+    ## including `""`), or one level below an addressed node.
+    let subs = subscriptList(ydbvar)
+    if subs == nil or subs.len == 0: return 0
+    if hasRange or isLiteralSubscript(subs[^1]): subs.len - 1
+    else: subs.len
+
+proc withAutoChildren(ydbvar: NimNode): NimNode =
+    ## Let the iterator decide at runtime whether the literal subscript addresses
+    ## a node (children are walked) or a key of the level (start point).
+    result = ydbvar
+    result.add(newTree(nnkExprColonExpr, ident"autoChildren", newLit(true)))
+
+func isEmptyLiteral(node: NimNode): bool {.inline.} =
+    ## `""` as a subscript: an explicit request for the children of the node.
+    node.kind == nnkStrLit and node.strVal.len == 0
+
 proc traversalCall(body: NimNode; basename: string;
                    implicitChildLevel = false): NimNode =
     ## Shared implementation of `Order`, `Query`, `OrderItr` and `QueryItr`.
     ##
-    ## `^G(k, "F" -> "H")` passes the range bounds along in the `YdbVar`; the
-    ## runtime templates bound the walk. `implicitChildLevel` (iterator forms)
-    ## makes a variable subscript address the node whose children are walked,
-    ## unless a range already marks the level that is walked.
-    var fromN, toN: NimNode
+    ## `^G(k, "F" -> "H")` passes the range bounds along in the `YdbVar`, an
+    ## `rx"^F"` subscript its pattern; the runtime templates bound and filter
+    ## the walk. `implicitChildLevel` (iterator forms) makes a variable subscript
+    ## address the node whose children are walked, unless a range already marks
+    ## the level that is walked.
+    var fromN, toN, patternN: NimNode
     var args: seq[NimNode]
-    transform(stripRange(body, true, fromN, toN), args)
+    transform(stripRange(stripFilter(body, patternN), true, fromN, toN), args)
     let (apiName, reverse) = getApiName(basename, args)
     var ydbvar = buildYdbVar(args)
     if fromN != nil:
         ydbvar = withRange(ydbvar, fromN, toN)
     elif implicitChildLevel:
-        # A literal subscript is the *start point* of the traversal (`$ORDER`), a
-        # subscript that comes from a variable/expression addresses a node, whose
-        # children are iterated (implicit trailing ""):
+        # A subscript that comes from a variable/expression addresses a node, so
+        # its children are iterated (implicit trailing ""). A literal sub script
+        # may address a node as well (`OrderItr ^City("DEU")` -> the cities of
+        # DEU) - that is decided at runtime from the node's descendants; a key
+        # without children stays the start point of the level:
         #   OrderItr ^GEO              -> first level, from the beginning
-        #   OrderItr ^GEO("U")         -> first level, after "U"
+        #   OrderItr ^GEO("U")         -> first level, after "U" (no such node)
         #   OrderItr ^GEO(country)     -> children of ^GEO(country)
+        #   OrderItr ^GEO("DEU")       -> children of ^GEO("DEU")
         #   OrderItr ^GEO(country,"M") -> children of ^GEO(country) after "M"
         let subs = subscriptList(ydbvar)
-        if subs != nil and subs.len > 0 and not isLiteralSubscript(subs[^1]):
-            subs.add(newLit(EMPTY_STRING))
+        if subs != nil and subs.len > 0:
+            if not isLiteralSubscript(subs[^1]):
+                subs.add(newLit(EMPTY_STRING))
+            elif not isEmptyLiteral(subs[^1]):
+                ydbvar = withAutoChildren(ydbvar)
+    if patternN != nil:
+        ydbvar = withFilter(ydbvar, patternN, filterLevelOf(ydbvar, fromN != nil))
     newCall(ident(apiName), newLit(reverse), ydbvar)
+
+template rx*(pattern: static string): string =
+    ## Marks a subscript as a regular-expression filter in a traversal:
+    ##
+    ## .. code-block:: nim
+    ##   for city in OrderItr ^City(country, rx"^Fa"):
+    ##     echo city
+    ##   for city in OrderItr ^City(country, "F" -> "H", rx"a$"):
+    ##     echo city
+    ##
+    ## The pattern is compiled once per traversal (`regex` package) and matched
+    ## in Nim while the tree is walked.
+    pattern
 
 macro Query*(body: untyped): untyped =
     traversalCall(body, "Query")

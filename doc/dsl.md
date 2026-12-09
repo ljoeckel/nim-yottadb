@@ -290,13 +290,14 @@ for key in OrderItr ^LL:
   # LAND
   # ORT
 
-# a literal subscript is the start point of the traversal
+# a subscript addresses a node: its children are iterated
 for key in OrderItr ^LL("HAUS"):
   echo key
-  # LAND
-  # ORT
+  # ELEKTRIK
+  # FLAECHEN
+  # HEIZUNG
 
-# a subscript from a variable addresses a node: its children are iterated
+# a subscript from a variable addresses a node the same way
 var house = "HAUS"
 for key in OrderItr ^LL(house):
   echo key
@@ -304,7 +305,8 @@ for key in OrderItr ^LL(house):
   # FLAECHEN
   # HEIZUNG
 
-# two subscripts: the last (literal) one is the start point
+# two subscripts: the last one is a key without children, so it is the start
+# point of its level
 for key in OrderItr ^LL(house,"F"):
   echo key
   # FLAECHEN
@@ -317,6 +319,9 @@ for key in OrderItr ^LL("HAUS",""):
   # FLAECHEN
   # HEIZUNG
 ```
+A subscript that does not address a node (it has neither a value nor
+descendants) is used as the start point of its level, like `$ORDER`:
+`OrderItr ^LL("NA")` continues with `ORT` when no `NA` key exists.
 ## Iterator postfix
 For both `Order` and `Query` there are iterators which simplify access.
 With a postfix notation the value returned by the iterator can be controlled:
@@ -371,27 +376,51 @@ for cnt in OrderItr ^LL("HAUS", "ELEKTRIK", "DOSEN", "").count:
   # 4
 ```
 
-## Filtering (regex)
-YottaDB's API has no regular expressions (M's pregexp `?` matching is only
-reachable through M code, e.g. via `CallM`), so filtering happens in Nim while
-the iterator walks the tree. Use `std/strutils` for prefix/contains checks, or a
-regex library:
+## Filters (regex)
+A subscript written as `rx".."` keeps only the keys matching the regular
+expression. Patterns are compiled once per traversal by the `regex` package
+(pure Nim, no PCRE); the matching happens in Nim, because YottaDB itself has no
+regular expressions:
 ```nim
-import std/strutils
+# keys of the walked level
+for key in OrderItr ^LL(rx"^H"):
+  echo key
+  # HAUS
 
-for city in OrderItr ^City("AFG", "F" -> "H"):
-  if city.startsWith("Fa"):        # no dependency
-    echo city
-    # Farāh
-    # Fayrōz Kōh
-    # Faīẕābād
+# children of a node: address the node, or use an explicit trailing ""
+for key in OrderItr ^LL("HAUS", "", rx"^H"):
+  echo key
+  # HEIZUNG
 
-# with PCRE (needs libpcre, `import std/re` or `std/nre`):
-#   for city in OrderItr ^City("AFG"):
-#     if city =~ re"^Fa": echo city
+# the single step forms return the first key that matches
+echo Order ^LL("HAUS", "", rx"^F")   # FLAECHEN
+echo Order ^LL("HAUS", "", rx"^X")   # "" (nothing matches)
+
+# filters and ranges combine
+for key in OrderItr ^LL("HAUS", "E" -> "I", rx"^H"):
+  echo key
+  # HEIZUNG
+
+# node traversal filters the same level
+for subs in QueryItr ^LL("HAUS", "", rx"^H").keys:
+  echo subs
+  # @["HAUS", "HEIZUNG"]
 ```
-Combining a range with a filter keeps the walk short: the range limits what is
-traversed, the filter decides what is kept.
+The pattern may also come from a `static string` constant, and `rex".."` is
+accepted as spelling too:
+```nim
+const housePrefix = "^H"
+for key in OrderItr ^LL(rx(housePrefix)):
+  echo key
+  # HAUS
+```
+Notes:
+- `rx".."` must be the last subscript, or the one before a `from -> to` range.
+- Matching is a search (`contains`): `rx"au"` matches `Zwickau`. Anchor with
+  `^`/`$` for whole-key matches, e.g. `rx"^Z.*(au|itz)$"` (see
+  `src/examples/geo/geo.nim`).
+- YottaDB's own M pattern matching (`?`) is not reachable from the SimpleAPI; it
+  has to run in M code, e.g. via `CallM`.
 
 ## str2zwr
 Save binary Data through YottaDB's API. This API is provided for compatibility; for most modern use cases simple Set/Get can do.

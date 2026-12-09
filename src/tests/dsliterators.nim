@@ -173,11 +173,17 @@ proc testOrderItrChildren() =
     implicitSubs.add s
   assert implicitSubs == @["1"]
 
-  # a literal subscript stays the start point of the traversal
-  var nextSubs: seq[string]
+  # a literal subscript addresses the node as well: its children are iterated
+  var literalSubs: seq[string]
   for s in OrderItr ^hello(1):
+    literalSubs.add s
+  assert literalSubs == @["1"]
+
+  # a literal key without children stays the start point of the traversal
+  var nextSubs: seq[string]
+  for s in OrderItr ^hello(5):
     nextSubs.add s
-  assert nextSubs == @["2", "3", "4", "5", "6", "7", "8", "9"]
+  assert nextSubs == @["6", "7", "8", "9"]
 
   var keys: seq[string]
   for k in OrderItr ^hello(1, "").key:

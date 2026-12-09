@@ -64,6 +64,7 @@ nimble install nimlangserver
 Now install the required packages for `nimyottadb``
 ```bash
 nimble install malebolgia
+nimble install regex
 ```
 Now you can start development with VisualStudio Code
 Install the following extensions:

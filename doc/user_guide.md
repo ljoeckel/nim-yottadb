@@ -401,13 +401,16 @@ while gbl.len > 0:
 ## 12. `Order` / `OrderItr` — traverse subscripts
 
 `Order` returns the **next subscript** at the last given level (a plain string
-like `"HAUS"`). `OrderItr` is its iterator form. The last subscript is either
-the start point of the traversal or the node to descend into:
+like `"HAUS"`). `OrderItr` is its iterator form. A subscript either addresses a
+node (its children are iterated) or, when no such node exists, is the start
+point of its level:
 
 - `OrderItr ^LL` — the first subscript level (`HAUS`, `LAND`, `ORT`)
-- `OrderItr ^LL("HAUS")` — the first level **after** `"HAUS"` (`LAND`, `ORT`);
-  a literal subscript is a start point (`$ORDER` semantics)
+- `OrderItr ^LL("HAUS")` — the children of `HAUS` (`ELEKTRIK`, ...), because
+  that node exists
 - `OrderItr ^LL(node)` — the children of the node held in a variable
+- `OrderItr ^LL("NA")` — no such node, so it is the start point: the first level
+  **after** `"NA"` (`ORT`) — `$ORDER` semantics
 - `OrderItr ^LL(node, "F")` — the children of `node` after `"F"`
 
 | Postfix | Result |
@@ -429,14 +432,14 @@ for key in OrderItr ^LL:
     echo key                    # HAUS, LAND, ORT
 
 for key in OrderItr ^LL("HAUS"):
-    echo key                    # LAND, ORT  (literal = start point)
+    echo key                    # ELEKTRIK, FLAECHEN, HEIZUNG  (node -> children)
 
 var house = "HAUS"
 for key in OrderItr ^LL(house):
     echo key                    # ELEKTRIK, FLAECHEN, HEIZUNG  (node -> children)
 
 for key in OrderItr ^LL(house, "F"):
-    echo key                    # FLAECHEN, HEIZUNG
+    echo key                    # FLAECHEN, HEIZUNG  ("F" = start point)
 
 for key in OrderItr ^LL("HAUS", "").key:
     echo key                    # ^LL(HAUS,ELEKTRIK), ...
@@ -451,8 +454,8 @@ for key, value in OrderItr ^LL("HAUS", "ELEKTRIK", "DOSEN", "").kv:
     echo key, "=", value
 ```
 
-> A literal subscript is the start point of the traversal (`$ORDER`), a subscript
-> taken from a variable addresses a node and iterates its children. `Order .key`
+> A subscript that addresses an existing node iterates its children; a key
+> without children is the start point of the traversal (`$ORDER`). `Order .key`
 > is **not** available for `Query`.
 
 ---
