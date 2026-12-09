@@ -1465,6 +1465,35 @@ macro ydb*(body: untyped): untyped =
     result = rewriteYdb(body)
 
 # --------------------
+# Subscript ranges (`from -> to`)
+# --------------------
+# `^G(k, "F" -> "H")` walks the subscripts of level `k` from "F" up to "H".
+# Both bounds are inclusive. Instead of comparing keys with Nim's string order
+# (which would disagree with YottaDB for canonical numbers), the first subscript
+# *beyond* the range end is looked up once and the walk stops when that key comes
+# up. A longer key sorts after its prefix, so a range over prefixes uses the next
+# prefix as end: `"F" -> "H"` covers all keys starting with F and G.
+
+func rangeLevel(v: YdbVar): int {.inline.} =
+  ## Index of the range subscript = the traversed level.
+  if v.hasRange and v.subscripts.len > 0: v.subscripts.high else: 0
+
+func rangeStart(v: YdbVar; reverse: static bool): string {.inline.} =
+  ## Key the walk starts at; a backwards walk starts at the upper bound.
+  if reverse: v.rangeHigh else: v.rangeLow
+
+proc rangeStopAt(v: YdbVar; reverse: static bool): string =
+  ## First existing subscript beyond the range end, "" when there is no range or
+  ## the end bound is the last key of the level.
+  if not v.hasRange or v.subscripts.len == 0: return ""
+  var probe = initYdbKey(v.name, v.subscripts)
+  probe.setSub(v.subscripts.high, (if reverse: v.rangeLow else: v.rangeHigh))
+  var nxt: string
+  let rc = when reverse: ydb_subscript_previous(probe, nxt)
+           else: ydb_subscript_next(probe, nxt)
+  if rc == YDB_OK: nxt else: ""
+
+# --------------------
 # Query Iterators
 # --------------------
 # `cur` is a reusable key cursor: `ydb_node_next` / `ydb_node_previous`
@@ -1472,10 +1501,24 @@ macro ydb*(body: untyped): untyped =
 template walkNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
   let v = resolveVar(ydbvar)
   var cur {.inject.} = initYdbKey(v.name, v.subscripts)
-  var rc {.inject.} = when reverse: ydb_node_previous(cur) else: ydb_node_next(cur)
-  while rc == YDB_OK:
+  let level = rangeLevel(v)
+  if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
+  let stopAt = rangeStopAt(v, reverse)
+  template outOfRange(): bool =
+    v.hasRange and cur.nsubs > level and cur.subscript(level) == stopAt
+  var started = false
+  template step(): int =
+    # A range includes its start key, which `ydb_node_next` would skip.
+    if v.hasRange and not started:
+      started = true
+      if ydb_data(cur) mod 10 == 1: YDB_OK
+      else: (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
+    else:
+      (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
+  var rc {.inject.} = step()
+  while rc == YDB_OK and not outOfRange():
     body
-    rc = when reverse: ydb_node_previous(cur) else: ydb_node_next(cur)
+    rc = step()
 
 # returns ^global(key,..)
 iterator QueryItrx*(reverse: static bool, ydbvar: YdbVar): string =
@@ -1512,11 +1555,28 @@ iterator QueryItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
 template walkOrderNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
   let v = resolveVar(ydbvar)
   var cur {.inject.} = initYdbKey(v.name, v.subscripts)
+  let level = rangeLevel(v)
+  if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
+  let stopAt = rangeStopAt(v, reverse)
   var nextSub: string
+  var started = false
+  template step(): int =
+    # A range includes its start key, which `$ORDER` would skip.
+    if v.hasRange and not started:
+      started = true
+      if ydb_data(cur) != 0:
+        nextSub = cur.subscript(level)
+        YDB_OK
+      else:
+        (when reverse: ydb_subscript_previous(cur, nextSub)
+         else: ydb_subscript_next(cur, nextSub))
+    else:
+      (when reverse: ydb_subscript_previous(cur, nextSub)
+       else: ydb_subscript_next(cur, nextSub))
   while true:
-    let rc = when reverse: ydb_subscript_previous(cur, nextSub)
-             else: ydb_subscript_next(cur, nextSub)
+    let rc = step()
     if rc != YDB_OK: break
+    if v.hasRange and nextSub == stopAt: break
     cur.key = nextSub
     body
 
@@ -1566,27 +1626,37 @@ type QueryType = enum
 template walkQ[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T =
     let v = resolveVar(ydbvar)
     var cur = initYdbKey(v.name, v.subscripts)
+    let level = rangeLevel(v)
+    if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
+    let stopAt = rangeStopAt(v, reverse)
+    template outOfRange(): bool =
+        v.hasRange and cur.nsubs > level and cur.subscript(level) == stopAt
+    var started = false
     template step(): int =
-        when reverse: ydb_node_previous(cur)
-        else: ydb_node_next(cur)
+        if v.hasRange and not started:
+            started = true
+            if ydb_data(cur) mod 10 == 1: YDB_OK
+            else: (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
+        else:
+            (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
     when qt == qtnext:
-        if step() == YDB_OK: keysToString(cur)
+        if step() == YDB_OK and not outOfRange(): keysToString(cur)
         else: EMPTY_STRING
     elif qt  == qtCount:
         var cnt = 0
-        while step() == YDB_OK:
+        while step() == YDB_OK and not outOfRange():
             inc cnt
         cnt
     elif qt == qtKeys:
-        if step() == YDB_OK: cur.toSeq()
+        if step() == YDB_OK and not outOfRange(): cur.toSeq()
         else: EMPTY_KEYS
     elif qt == qtKv:
-        if step() == YDB_OK:
+        if step() == YDB_OK and not outOfRange():
             (keysToString(cur), ydb_get(cur))
         else:
             (EMPTY_STRING, EMPTY_STRING)
     elif qt == qtValue:
-        if step() == YDB_OK: ydb_get(cur)
+        if step() == YDB_OK and not outOfRange(): ydb_get(cur)
         else: EMPTY_STRING
     else:
         default(T)
@@ -1600,23 +1670,38 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
     let name = v.name
     var subs = v.subscripts
     var cur = initYdbKey(name, subs)
+    let level = rangeLevel(v)
+    if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
+    let stopAt = rangeStopAt(v, reverse)
     var nextSub: string
+    var started = false
     template step(): int =
-        when reverse: ydb_subscript_previous(cur, nextSub)
-        else: ydb_subscript_next(cur, nextSub)
+        # A range includes its start key, which `$ORDER` would skip.
+        if v.hasRange and not started:
+            started = true
+            if ydb_data(cur) != 0:
+                nextSub = cur.subscript(level)
+                YDB_OK
+            else:
+                (when reverse: ydb_subscript_previous(cur, nextSub)
+                 else: ydb_subscript_next(cur, nextSub))
+        else:
+            (when reverse: ydb_subscript_previous(cur, nextSub)
+             else: ydb_subscript_next(cur, nextSub))
+    template outOfRange(): bool = v.hasRange and nextSub == stopAt
     when qt == qtnext:
         let rc = step()
-        if rc == YDB_OK: nextSub
+        if rc == YDB_OK and not outOfRange(): nextSub
         else: EMPTY_STRING
     elif qt == qtCount:
-        while step() == YDB_OK:
+        while step() == YDB_OK and not outOfRange():
           inc result
           if subs.len > 0: subs[^1] = nextSub
           else: subs.add(nextSub)
         result
     elif qt == qtKeys:
         let rc = step()
-        if rc != YDB_OK: return @[]
+        if rc != YDB_OK or outOfRange(): return @[]
         if subs.len > 0:
             subs[^1] = nextSub
         else:
@@ -1624,7 +1709,7 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
         subs
     elif qt == qtKey:
         let rc = step()
-        if rc == YDB_OK:
+        if rc == YDB_OK and not outOfRange():
             if subs.len > 0:
               subs[^1] = nextSub
             else:
@@ -1634,7 +1719,7 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
             EMPTY_STRING
     elif qt == qtValue:
         let rc = step()
-        if rc != YDB_OK: return EMPTY_STRING
+        if rc != YDB_OK or outOfRange(): return EMPTY_STRING
         if subs.len > 0:
             subs[^1] = nextSub
         else:
@@ -1642,7 +1727,7 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
         ydb_get(cur)
     elif qt == qtKv:
         let rc = step()
-        if rc != YDB_OK: return (EMPTY_STRING, EMPTY_STRING)
+        if rc != YDB_OK or outOfRange(): return (EMPTY_STRING, EMPTY_STRING)
         if subs.len > 0:
             subs[^1] = nextSub
         else:
@@ -1669,17 +1754,101 @@ proc QueryxVAL*(isReverse: static bool, ydbvar: YdbVar): string =
 proc QueryxCOUNT*(isReverse: static bool, ydbvar: YdbVar): int =
   walkQ[int](qtCount, ydbvar, isReverse)
 
-macro Query*(body: untyped): untyped =
+# ----------------------------------------
+# Traversal macros (`Order`, `Query`, ...)
+# ----------------------------------------
+func isLiteralSubscript(node: NimNode): bool =
+    ## `true` for a subscript written as a literal in the DSL: `"M"`, `4711`,
+    ## `1.5`. Numbers arrive as `$(4711)` from `transformCallNode`, variables and
+    ## other expressions stay calls/idents.
+    case node.kind
+    of nnkStrLit, nnkRStrLit, nnkIntLit, nnkFloatLit, nnkCharLit:
+        true
+    of nnkCall:
+        node.len == 2 and node[0].kind in {nnkIdent, nnkSym} and
+            node[0].strVal == "$" and
+            node[1].kind in {nnkStrLit, nnkRStrLit, nnkIntLit, nnkFloatLit, nnkCharLit}
+    else:
+        false
+
+func subscriptList(ydbvar: NimNode): NimNode =
+    ## The `@[..]` subscript list of a `YdbVar(...)` object constructor.
+    if ydbvar.kind != nnkObjConstr: return nil
+    for i in 0 ..< ydbvar.len:
+        if ydbvar[i].kind == nnkExprColonExpr and ydbvar[i][0].strVal == "subscripts":
+            return ydbvar[i][1][1]
+    nil
+
+func isRangeNode(node: NimNode): bool {.inline.} =
+    ## A `from -> to` (or `from .. to`) range in subscript position.
+    node.kind == nnkInfix and node.len == 3 and
+        node[0].kind in {nnkIdent, nnkSym} and node[0].strVal in ["->", ".."]
+
+proc stripRange(node: NimNode; lastChild: bool; fromN, toN: var NimNode): NimNode =
+    ## Replace a `from -> to` subscript with its start key and report the bounds
+    ## through `fromN`/`toN` (both stay nil when there is no range).
+    if isRangeNode(node):
+        if not lastChild:
+            error("a `from -> to` range must be the last (walked) subscript: " &
+                  repr(node), node)
+        fromN = node[1]
+        toN = node[2]
+        return node[1]
+    if node.len == 0: return node
+    var children = newSeq[NimNode](node.len)
+    var changed = false
+    for i in 0 ..< node.len:
+        children[i] = stripRange(node[i], i == node.len - 1, fromN, toN)
+        if children[i] != node[i]: changed = true
+    if not changed: return node
+    result = copyNimNode(node)
+    for c in children: result.add(c)
+
+func rangeBound(node: NimNode): NimNode =
+    ## A range bound as runtime string: literals stay, expressions get `$`.
+    if node.kind in {nnkStrLit, nnkRStrLit, nnkTripleStrLit}: node
+    else: newCall(ident"$", node)
+
+proc withRange(ydbvar, fromN, toN: NimNode): NimNode =
+    ## Attach the range bounds to the `YdbVar(...)` constructor.
+    result = ydbvar
+    result.add(newTree(nnkExprColonExpr, ident"hasRange", newLit(true)))
+    result.add(newTree(nnkExprColonExpr, ident"rangeLow", rangeBound(fromN)))
+    result.add(newTree(nnkExprColonExpr, ident"rangeHigh", rangeBound(toN)))
+
+proc traversalCall(body: NimNode; basename: string;
+                   implicitChildLevel = false): NimNode =
+    ## Shared implementation of `Order`, `Query`, `OrderItr` and `QueryItr`.
+    ##
+    ## `^G(k, "F" -> "H")` passes the range bounds along in the `YdbVar`; the
+    ## runtime templates bound the walk. `implicitChildLevel` (iterator forms)
+    ## makes a variable subscript address the node whose children are walked,
+    ## unless a range already marks the level that is walked.
+    var fromN, toN: NimNode
     var args: seq[NimNode]
-    transform(body, args)
-    let (apiName, reverse) = getApiName("Query", args)
-    newCall(ident(apiName), newLit(reverse), buildYdbVar(args))
+    transform(stripRange(body, true, fromN, toN), args)
+    let (apiName, reverse) = getApiName(basename, args)
+    var ydbvar = buildYdbVar(args)
+    if fromN != nil:
+        ydbvar = withRange(ydbvar, fromN, toN)
+    elif implicitChildLevel:
+        # A literal subscript is the *start point* of the traversal (`$ORDER`), a
+        # subscript that comes from a variable/expression addresses a node, whose
+        # children are iterated (implicit trailing ""):
+        #   OrderItr ^GEO              -> first level, from the beginning
+        #   OrderItr ^GEO("U")         -> first level, after "U"
+        #   OrderItr ^GEO(country)     -> children of ^GEO(country)
+        #   OrderItr ^GEO(country,"M") -> children of ^GEO(country) after "M"
+        let subs = subscriptList(ydbvar)
+        if subs != nil and subs.len > 0 and not isLiteralSubscript(subs[^1]):
+            subs.add(newLit(EMPTY_STRING))
+    newCall(ident(apiName), newLit(reverse), ydbvar)
+
+macro Query*(body: untyped): untyped =
+    traversalCall(body, "Query")
 
 macro QueryItr*(body: untyped): untyped =
-    var args: seq[NimNode]
-    transform(body, args)
-    let (apiName, reverse) = getApiName("QueryItr", args)
-    newCall(ident(apiName), newLit(reverse), buildYdbVar(args))
+    traversalCall(body, "QueryItr")
 
 
 #================
@@ -1704,49 +1873,10 @@ proc OrderxCOUNT*(isReverse: static bool, ydbvar: YdbVar): int =
   walkO[int](qtCount, ydbvar, isReverse)
 
 macro Order*(body: untyped): untyped =
-    var args: seq[NimNode]
-    transform(body, args)
-    let (apiName, reverse) = getApiName("Order", args)
-    newCall(ident(apiName), newLit(reverse), buildYdbVar(args))
-
-func isLiteralSubscript(node: NimNode): bool =
-    ## `true` for a subscript written as a literal in the DSL: `"M"`, `4711`,
-    ## `1.5`. Numbers arrive as `$(4711)` from `transformCallNode`, variables and
-    ## other expressions stay calls/idents.
-    case node.kind
-    of nnkStrLit, nnkRStrLit, nnkIntLit, nnkFloatLit, nnkCharLit:
-        true
-    of nnkCall:
-        node.len == 2 and node[0].kind in {nnkIdent, nnkSym} and
-            node[0].strVal == "$" and
-            node[1].kind in {nnkStrLit, nnkRStrLit, nnkIntLit, nnkFloatLit, nnkCharLit}
-    else:
-        false
-
-func subscriptList(ydbvar: NimNode): NimNode =
-    ## The `@[..]` subscript list of a `YdbVar(...)` object constructor.
-    if ydbvar.kind != nnkObjConstr: return nil
-    for i in 0 ..< ydbvar.len:
-        if ydbvar[i].kind == nnkExprColonExpr and ydbvar[i][0].strVal == "subscripts":
-            return ydbvar[i][1][1]
-    nil
+    traversalCall(body, "Order")
 
 macro OrderItr*(body: untyped): untyped =
-    var args: seq[NimNode]
-    transform(body, args)
-    let (apiName, reverse) = getApiName("OrderItr", args)
-    var ydbvar = buildYdbVar(args)
-    # A literal subscript is the *start point* of the traversal (`$ORDER`), a
-    # subscript that comes from a variable/expression addresses a node, whose
-    # children are iterated (implicit trailing ""):
-    #   OrderItr ^GEO              -> first level, from the beginning
-    #   OrderItr ^GEO("U")         -> first level, after "U"
-    #   OrderItr ^GEO(country)     -> children of ^GEO(country)
-    #   OrderItr ^GEO(country,"M") -> children of ^GEO(country) after "M"
-    let subs = subscriptList(ydbvar)
-    if subs != nil and subs.len > 0 and not isLiteralSubscript(subs[^1]):
-        subs.add(newLit(EMPTY_STRING))
-    newCall(ident(apiName), newLit(reverse), ydbvar)
+    traversalCall(body, "OrderItr", implicitChildLevel = true)
 
 
 #================

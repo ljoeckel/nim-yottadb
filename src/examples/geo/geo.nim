@@ -1,53 +1,75 @@
 import yottadb
-import ydbutils
-import std/[parsecsv, streams]
+import std/[parsecsv, streams, strutils]
+
+type City = object
+    lat: float
+    lng: float
+    population: int
+    city: string
+    city_ascii: string
+    country: string
+    iso2: string
+    iso3: string
+    admin_name: string
+    capital: string
+    id: string
+
+func getFloat(s: string): float =
+    try: result = parseFloat(s)
+    except: result = 0.0
+
+func getInt(s: string): int =
+    try: result = parseInt(s)
+    except: result = 0
 
 
-proc loadCities() =
-    Kill ^City
-    var stream = newFileStream("worldcities.csv", fmRead)
+proc setupCities() =
+    if (Order ^City) != "": return  # setup on demand
+
+    let stream = newFileStream("worldcities.csv", fmRead)
     if stream == nil: quit("Could not open worldcities.csv")
 
     var parser: CsvParser
     open(parser, stream, "worldcities.csv")
     readHeaderRow(parser) # Optional: loads column names into parser.headers
 
-    type City = object
-        city, city_ascii, lat, lng, country, iso2, iso3, admin_name, capital, population, id: string
-
     while readRow(parser):
         let rows = parser.row
+        echo rows
         let city = City(
             city: rows[0],
             city_ascii: rows[1],
-            lat: rows[2],
-            lng: rows[3],
+            lat: getFloat(rows[2]),
+            lng: getFloat(rows[3]),
             country: rows[4],
             iso2: rows[5],
             iso3: rows[6],
             admin_name: rows[7],
             capital: rows[8],
-            population: rows[9],
+            population: getFloat(rows[9]).int,
             id: rows[10]
         )    
         let id = @[city.iso3, city.city]
         saveObject[City](id, city)
 
 
-loadCities()
+proc getCity(country: string, city: string): City =
+    let id = @[country, city]
+    loadObject[City](id)
 
 
-for country in OrderItr ^City:
-  echo "All cities for Country=", country
-  for city in OrderItr ^City(country):
-    echo "  city=", city
-  echo "All cities for Country ", country, " starting from M"
-  for city in OrderItr ^City(country, "M"):
-    echo "  city=", city
+if isMainModule:
+    setupCities()
 
-echo "Countries starting with U"
-for country in OrderItr ^City("Z"):
-    echo "20 Country=", country  
+    for country in OrderItr ^City:
+      for numberOfCities in OrderItr ^City(country).count:
+        echo country, " Cities: ", numberOfCities
 
-let stats = countGlobalDetail("^City")
-echo "stats=", stats
+    # `from -> to` is an inclusive subscript range. Keys are compared in
+    # YottaDB collation, so "H" is the first key after every "G..." name.
+    echo "All countries in range CH..DEU"
+    for country in OrderItr ^City("CRI".."DEU"):
+        echo country
+        # Both '..' and '->' may be used
+        for city in OrderItr ^City(country, "X"->"Zz"):
+            echo "  ", city

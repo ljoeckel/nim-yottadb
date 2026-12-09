@@ -96,8 +96,82 @@ proc readnext() =
     dbdata.add(subs)
   assert dbdata == refdata
 
+proc ranges() =
+  # `from -> to` walks a subscript level between two inclusive bounds
+  Kill:
+    ^rng
+    ^rng2
+    ^rngnum
+  Set:
+    ^rng("A") = "1"
+    ^rng("B") = "2"
+    ^rng("C") = "3"
+    ^rng("D") = "4"
+    ^rng("E") = "5"
+    ^rng2("c1", "B") = "1"
+    ^rng2("c1", "C") = "1"
+    ^rng2("c1", "D") = "1"
+    ^rng2("c2", "B") = "1"
+    ^rngnum(9) = "9"
+    ^rngnum(10) = "10"
+    ^rngnum(11) = "11"
+    ^rngnum(12) = "12"
+
+  var got: seq[string]
+  for k in OrderItr ^rng("B" -> "D"):
+    got.add k
+  assert got == @["B", "C", "D"], $got
+
+  got.setLen(0)
+  for k in OrderItr ^rng("B" -> "D").reverse:
+    got.add k
+  assert got == @["D", "C", "B"], $got
+
+  # `..` is accepted as well
+  got.setLen(0)
+  for k in OrderItr ^rng("B" .. "C"):
+    got.add k
+  assert got == @["B", "C"], $got
+
+  # a range of one key
+  got.setLen(0)
+  for k in OrderItr ^rng("B" -> "B"):
+    got.add k
+  assert got == @["B"], $got
+
+  # single step: the first key of the range, reverse: the last one
+  assert (Order ^rng("B" -> "D")) == "B", Order ^rng("B" -> "D")
+  assert (Order ^rng("B" -> "D").reverse) == "D"
+  assert (Order ^rng("X" -> "Z")) == ""
+  assert (Order ^rng("B" -> "D").count) == 3
+  var cnt = 0
+  for c in OrderItr ^rng("B" -> "D").count:
+    cnt = c
+  assert cnt == 3, $cnt
+
+  # node traversal of the same range
+  got.setLen(0)
+  for subs in QueryItr ^rng("B" -> "D").keys:
+    got.add subs[0]
+  assert got == @["B", "C", "D"], $got
+  assert (Query ^rng("B" -> "D").keys) == @["B"]
+  assert (Query ^rng("B" -> "D").count) == 3
+
+  # range on an inner level
+  got.setLen(0)
+  for city in OrderItr ^rng2("c1", "B" -> "C"):
+    got.add city
+  assert got == @["B", "C"], $got
+
+  # bounds are compared in YottaDB collation: 9 < 10 < 11
+  got.setLen(0)
+  for k in OrderItr ^rngnum(9 -> 11):
+    got.add k
+  assert got == @["9", "10", "11"], $got
+
 if isMainModule:
     test "setup": setup()
     test "stringAndSequence": stringAndSequence()
     test "setNextPrev": setNextPrevTest()
     test "readnext": readnext()
+    test "ranges": ranges()

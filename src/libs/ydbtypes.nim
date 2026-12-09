@@ -58,6 +58,13 @@ type
     value*: string
     typdesc*: string
     subscripts*: Subscripts
+    hasRange*: bool
+    ## `true` when the last subscript is a `from -> to` range (Order/Query and
+    ## their iterator forms).
+    rangeLow*: string
+    ## Inclusive lower bound of the range.
+    rangeHigh*: string
+    ## Inclusive upper bound of the range.
 
   YdbKey* = object
     ## Reusable key: variable name plus subscripts, without per-call allocation.

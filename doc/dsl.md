@@ -233,6 +233,45 @@ Traverse the globals backwards at a given index level.
 echo Order ^LL("LAND").reverse
 # HAUS
 ```
+
+## Ranges (from -> to)
+A subscript written as `from -> to` (or `from .. to`) walks a subscript level
+between two **inclusive** bounds:
+```nim
+for key in OrderItr ^LL("HAUS", "E" -> "G"):
+  echo key
+  # ELEKTRIK
+  # FLAECHEN
+
+# backwards: starts at the upper bound
+for key in OrderItr ^LL("HAUS", "E" -> "G").reverse:
+  echo key
+  # FLAECHEN
+  # ELEKTRIK
+```
+The single-step forms return the first key of the range, `""` when the range is
+empty:
+```nim
+echo Order ^LL("HAUS", "E" -> "G")           # ELEKTRIK
+echo Order ^LL("HAUS", "E" -> "G").reverse   # FLAECHEN
+echo Order ^LL("HAUS", "X" -> "Z")           # "" (nothing in range)
+```
+`Query` / `QueryItr` bound the same level while walking nodes:
+```nim
+for key in QueryItr ^LL("HAUS", "E" -> "G"):
+  echo key
+  # ^LL(HAUS,ELEKTRIK)
+  # ^LL(HAUS,FLAECHEN)
+```
+Notes:
+- Bounds are compared in YottaDB collation, not with Nim's string order: numeric
+  subscripts sort numerically, so `^X(9 -> 11)` contains 9, 10 and 11.
+- A longer key sorts after its prefix, so `"G"` as end bound excludes `"GE..."`:
+  a range over prefixes uses the next prefix as end — `"F" -> "H"` covers all
+  keys starting with F and G (see `src/examples/geo/geo.nim`).
+- The range must be the last (walked) subscript; anything else is a compile
+  error.
+
 ## QueryItr
 ```nim
 for key in QueryItr ^LL:
@@ -331,6 +370,28 @@ for cnt in OrderItr ^LL("HAUS", "ELEKTRIK", "DOSEN", "").count:
   echo cnt
   # 4
 ```
+
+## Filtering (regex)
+YottaDB's API has no regular expressions (M's pregexp `?` matching is only
+reachable through M code, e.g. via `CallM`), so filtering happens in Nim while
+the iterator walks the tree. Use `std/strutils` for prefix/contains checks, or a
+regex library:
+```nim
+import std/strutils
+
+for city in OrderItr ^City("AFG", "F" -> "H"):
+  if city.startsWith("Fa"):        # no dependency
+    echo city
+    # Farāh
+    # Fayrōz Kōh
+    # Faīẕābād
+
+# with PCRE (needs libpcre, `import std/re` or `std/nre`):
+#   for city in OrderItr ^City("AFG"):
+#     if city =~ re"^Fa": echo city
+```
+Combining a range with a filter keeps the walk short: the range limits what is
+traversed, the filter decides what is kept.
 
 ## str2zwr
 Save binary Data through YottaDB's API. This API is provided for compatibility; for most modern use cases simple Set/Get can do.
