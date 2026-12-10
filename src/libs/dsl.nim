@@ -17,12 +17,6 @@ const
     PREFIX_CHARS = {'^', '+', '-', '$', '@'}
     INDIRECTION = "@"
     INDIRECTION_KEYS = "@["
-    VALUEMARK = "!"
-    TYPEDESC = "†"
-    DATAVAL = "∂"
-    FIELDMARK = "|"
-    DEFAULT="default"
-    BY = "by"
     TIMEOUT = "timeout"
     EMPTY_KEYS = @[]
     EMPTY_STRING = ""
@@ -201,38 +195,6 @@ func resolvedName(v: YdbVar): string {.inline.} =
   else: v.name
 
 
-proc getApiName(basename: string; args: var seq[NimNode]): (string, bool) =
-  ## Compose the runtime proc name from the trailing `.postfix` pairs that
-  ## `transform` appended as (`TYPEDESC`, `$postfix`), e.g. for
-  ##   Get ^Seq(1).seqInt.gzip  ->  [.., "†", seqInt, "†", gzip]
-  ## GZIP/ZLIB are collected into `secondArg` and appended last, so the
-  ## compression postfix is position-independent (.seqInt.gzip == .gzip.seqInt).
-  var reverse: bool
-  var apiName = basename & "x"
-  var secondArg: string
-
-  # Scan from the end (outermost postfix first) and drop the consumed pairs with
-  # a single `setLen`, instead of re-slicing the whole seq on every postfix.
-  var i = args.high
-  while i >= 2 and args[i-1].kind == nnkStrLit and args[i-1].strVal == TYPEDESC:
-    let arg = args[i][1].strVal.toUpperAscii()
-    case arg
-    of KEY, KEYS, KV, SV, COUNT, VAL,
-       SEQSTRING, SEQINT, SEQFLOAT, SEQBOOL:
-      apiName.add(arg)
-    of REVERSE:
-      reverse = true
-    of GZIP, ZLIB, LZ4, ZSTD:
-      secondArg = arg
-    else:
-      error("unsupported postfix '" & arg & "'", args[i])
-    dec i, 2
-
-  args.setLen(i + 1)
-  if secondArg.len > 0:
-    apiName.add(secondArg)
-  (apiName, reverse)
-
 # ----------------------------------------
 # DSL postfix vs. regular value operations
 # ----------------------------------------
@@ -410,104 +372,159 @@ proc applyValueOps(read: NimNode; ops: seq[NimNode]): NimNode =
 # ------------------
 # Macro procs
 # ------------------
-template transformCallNode(node: NimNode) =
-    case node.kind
-    of nnkStrLit, nnkPrefix:  # "abc" / let id=4711; Get ^gbl($id)
-        args.add(node)
-    of nnkIdent, nnkInfix, nnkDotExpr, nnkIntLit, nnkFloatLit, nnkCharLit, nnkBracketExpr:
-        args.add(newCall(ident"$", node))
+# ----------------------
+# DSL statement parser
+# ----------------------
+# Every DSL statement is parsed straight into `VarSpec`s and emitted as a
+# `YdbVar(...)` object constructor. Structural parts (prefix, name, literal
+# subscripts) are resolved at compile time, runtime expressions (e.g. `$id`)
+# are kept as-is.
+
+type
+  VarSpec = object
+    ## One variable of a DSL statement: `^GBL(1, $id).seqInt = "x"`.
+    prefix: NimNode         ## "^", "@", "$", "+^", "-^" (string literal) or nil
+    name: NimNode           ## literal name or runtime expression (`@gbl`)
+    value: NimNode          ## `= value`, `default=..`, `by=..` or nil
+    subs: seq[NimNode]      ## subscript expressions
+    postfixes: seq[string]  ## DSL postfix chain: `.seqInt.gzip` -> @[seqInt, gzip]
+    isAttr: bool            ## `timeout=..` entry of a `Lock`, not a variable
+
+  VarBuilder = object
+    ## The variables of one DSL statement plus the attributes following them.
+    vars: seq[VarSpec]
+    cur: VarSpec
+    single: bool            ## one variable only: attributes become its value
+
+proc flush(b: var VarBuilder) =
+  ## Finish the variable being parsed, if any.
+  if b.cur.name != nil:
+    b.vars.add move(b.cur)
+    b.cur = VarSpec()
+
+func isDollar(node: NimNode): bool {.inline.} =
+  ## `$x` parses as `Prefix($, x)` and already is a string expression.
+  node.kind == nnkPrefix and node.len == 2 and node[0].strVal == "$"
+
+proc addSub(b: var VarBuilder; node: NimNode) =
+  ## One subscript: string literals and string expressions stay as they are,
+  ## everything else is converted with `$` at runtime.
+  case node.kind
+  of nnkStrLit, nnkPrefix:
+    b.cur.subs.add(node)
+  of nnkIdent, nnkInfix, nnkDotExpr, nnkIntLit, nnkFloatLit, nnkCharLit,
+     nnkBracketExpr:
+    b.cur.subs.add(newCall(ident"$", node))
+  else:
+    error("unsupported subscript expression: " & $node.kind, node)
+
+proc parseVar(b: var VarBuilder; node: NimNode)
+
+proc parseBracket(b: var VarBuilder; node: NimNode) =
+  ## `@["a", 4711]` in subscript position: the array elements are the subscripts.
+  for child in node:
+    case child.kind
+    of nnkPrefix: b.cur.subs.add(newCall(ident"$", child[1]))
+    of nnkIdent, nnkInfix: b.cur.subs.add(newCall(ident"$", child))
+    else: b.parseVar(child)
+
+proc addSubExpr(b: var VarBuilder; node: NimNode) =
+  ## One subscript of an indirection call, which may be an `@[..]` array:
+  ## `@gbl(@["A", id])`.
+  if node.kind == nnkPrefix and node.len == 2 and
+      node[0].strVal == INDIRECTION and node[1].kind == nnkBracket:
+    b.parseBracket(node[1])
+  else:
+    b.addSub(node)
+
+proc parseVar(b: var VarBuilder; node: NimNode) =
+  ## Parse one variable expression: `^gbl(..)`, `@var`, `local(..)`, ...
+  case node.kind
+  of nnkPar, nnkTupleConstr:       # `(^gbl, default=4711)`, redundant parens
+    for child in node: b.parseVar(child)
+
+  of nnkStmtList:                  # `Set:` / `Kill:` block
+    for child in node:
+      b.parseVar(child)
+      b.flush()
+
+  of nnkCurly:                     # `{ ^A, ^B, timeout=1 }`: one variable each
+    for child in node:
+      b.parseVar(child)
+      b.flush()
+
+  of nnkPrefix:
+    if node.len == 2 and node[0].strVal == INDIRECTION and node[1].kind == nnkBracket:
+      # `^gbl(@["abc", 4711])`: the '@' marks an array argument, not indirection
+      b.parseBracket(node[1])
     else:
-        error("unsupported subscript expression: " & $node.kind, node)
+      b.cur.prefix = newLit(node[0].strVal)
+      b.parseVar(node[1])
 
-
-proc transform(node: NimNode, args: var seq[NimNode], attributes: seq[string] = @[]) =
-    case node.kind
-    of nnkTupleConstr:        
-        for i in 0..<node.len:
-            transform(node[i], args, attributes)
-    of nnkCurly:
-        for i in 0..<node.len:
-            transform(node[i], args, attributes)
-            args.add(newLit(FIELDMARK))
-    of nnkPrefix:
-        if node.len > 1 and node[1].kind == nnkBracket and node[0].strVal == INDIRECTION:
-            # Ignore '@'  ^gbl(@["abc",4711])
-            discard
-        else:
-          args.add(newLit(node[0].strVal))
-        transform(node[1], args, attributes)
-    of nnkIdent, nnkInfix:
-        if args.len > 0 and (args[0].strVal == INDIRECTION or args[^1].strVal == INDIRECTION):
-            args.add(node)
-        else:
-            args.add(newLit(node.strVal))
-    of nnkCall:
-        if node.len > 1 and node[0].kind == nnkPrefix and node[0][0].strVal == INDIRECTION: # Get @gbl("field") extend index
-            for i in 0..<node.len:
-                if node[i].kind == nnkPrefix:
-                    if node[i][0].strVal == "$":
-                        args.add(newCall(ident"$", node[i][1])) # add variable ($id)
-                    else:
-                        transform(node[i], args, attributes)    
-                else:
-                    transformCallNode(node[i])
-        elif node.len > 1 and node[1].kind == nnkPrefix and node[1][0].strVal == INDIRECTION: # seq[]
-            args.add(newLit(node[0].strVal)) # the variable name
-            for i in 1..<node.len:
-                transform(node[i], args, attributes)
-        else:
-            args.add(newLit(node[0].strVal)) # the variable name
-            for i in 1..<node.len:
-                transformCallNode(node[i])
-    of nnkAsgn:
-        transform(node[0], args, attributes) # resolve lhs
-        args.add(newLit(VALUEMARK))
-        args.add(newCall(ident"$", node[1])) # add value
-    of nnkIntLit, nnkFloatLit, nnkCharLit:
-        args.add(newCall(ident"$", node))
-    of nnkStrLit:
-        args.add(node)
-    of nnkDiscardStmt:
-      discard
-    of nnkExprEqExpr:   # by=, timeout=, default=, ... handeled by findAttributes
-      args.add(newLit(DATAVAL))
-      args.add(newCall(ident"$", node[1]))
-    of nnkDotExpr:
-        transform(node[0], args, attributes)
-        args.add(newLit(TYPEDESC))
-        args.add(newCall(ident"$", node[1]))
-    of nnkBracket:
-        for i in 0..<node.len:
-            case node[i].kind
-            of nnkPrefix: # [$varname, "x", 4711
-                args.add(newCall(ident"$", node[i][1]))
-            of nnkIdent, nnkInfix:
-                args.add(newCall(ident"$", node[i]))
-            else:
-                transform(node[i], args, attributes)
+  of nnkIdent, nnkInfix:           # `localvar`, `@localvar`
+    if b.cur.prefix != nil and b.cur.prefix.strVal == INDIRECTION:
+      b.cur.name = node            # indirection name, resolved at runtime
+    elif b.cur.name == nil:
+      b.cur.name = newLit(node.strVal)
     else:
-        error("unsupported node kind: " & $node.kind, node)
+      b.cur.subs.add(newLit(node.strVal))
 
-
-template processStmtList(body: NimNode) =
-    if body.kind == nnkStmtList:
-        for i in 0..<body.len:
-            transform(body[i], args)
-            if i < body.len-1: args.add(newLit(FIELDMARK))
+  of nnkCall:
+    if node.len > 1 and node[0].kind == nnkPrefix and node[0].len == 2 and
+        node[0][0].strVal == INDIRECTION:
+      # `@gbl(1, 2)` / `@GLOBAL($txid, $tnr)`: indirection with subscripts
+      b.cur.prefix = newLit(INDIRECTION)
+      b.cur.name = node[0][1]
+      for i in 1 ..< node.len:
+        if isDollar(node[i]): b.cur.subs.add(newCall(ident"$", node[i][1]))
+        else: b.addSubExpr(node[i])
+    elif node.len > 1 and node[1].kind == nnkPrefix and node[1].len == 2 and
+        node[1][0].strVal == INDIRECTION:
+      # `^gbl(@["a", 4711])`: the first subscript is an array
+      b.cur.name = newLit(node[0].strVal)
+      for i in 1 ..< node.len: b.parseVar(node[i])
     else:
-        transform(body, args)
+      b.cur.name = newLit(node[0].strVal)
+      for i in 1 ..< node.len: b.addSub(node[i])
 
-# ----------------------------
-# proc related helper proc's
-# ----------------------------
+  of nnkAsgn:                      # `Set: ^gbl(1) = "x"`
+    b.parseVar(node[0])
+    b.cur.value = newCall(ident"$", node[1])
+
+  of nnkExprEqExpr:                # `default=..`, `by=..`, `timeout=..`
+    let value = newCall(ident"$", node[1])
+    if b.single:
+      b.cur.value = value          # `Get (^X, default=1)`, `Increment (^X, by=5)`
+    else:
+      b.vars.add VarSpec(isAttr: true, name: newLit(node[0].strVal), value: value)
+
+  of nnkDotExpr:                   # `.seqInt`, `.gzip`, ...
+    b.parseVar(node[0])
+    b.cur.postfixes.add(node[1].strVal)
+
+  of nnkIntLit, nnkFloatLit, nnkCharLit:
+    let value = newCall(ident"$", node)
+    if b.cur.name == nil: b.cur.name = value else: b.cur.subs.add(value)
+
+  of nnkStrLit:
+    if b.cur.name == nil: b.cur.name = node else: b.cur.subs.add(node)
+
+  of nnkBracket:
+    b.parseBracket(node)
+
+  of nnkDiscardStmt:
+    discard
+
+  else:
+    error("unsupported node kind: " & $node.kind, node)
 
 # ----------------------------
 # Compile-time YdbVar builders
 # ----------------------------
-# The macros build YdbVar object literals directly instead of emitting a flat
-# varargs string array that has to be parsed at runtime.  Structural tokens
-# (prefix, name, markers, literal subscripts) are resolved here at compile time;
-# runtime expressions (e.g. `$id`) are kept as-is.
+# The macros emit a `YdbVar(...)` object constructor per variable instead of a
+# flat varargs string array that has to be parsed at runtime. Structural parts
+# (prefix, name, literal subscripts) are resolved here at compile time; runtime
+# expressions (e.g. `$id`) are kept as-is.
 
 proc concatStr(a, b: NimNode): NimNode =
   # Constant-fold `a & b` when both sides are string literals, otherwise emit `&`.
@@ -522,7 +539,7 @@ proc ydbVar*(prefix, name, value, typdesc: string, subscripts: Subscripts): YdbV
   result = YdbVar(prefix: prefix, name: name, value: value, typdesc: typdesc, subscripts: subscripts)
 
 
-proc makeYdbVar(prefix, name, value, typdesc: NimNode, subscripts: seq[NimNode]): NimNode =
+proc makeYdbVar(prefix, name, value: NimNode, subscripts: seq[NimNode]): NimNode =
   # Emit an object constructor `YdbVar(...)` instead of a `ydbVar(...)` proc
   # call: the compiler moves the subscript seq into the object, while the proc
   # call would deep-copy it (one allocation per DSL statement).
@@ -536,163 +553,95 @@ proc makeYdbVar(prefix, name, value, typdesc: NimNode, subscripts: seq[NimNode])
     result.add(newTree(nnkExprColonExpr, ident"name", name))
   if value != nil:
     result.add(newTree(nnkExprColonExpr, ident"value", value))
-  if typdesc != nil:
-    result.add(newTree(nnkExprColonExpr, ident"typdesc", typdesc))
   result.add(newTree(nnkExprColonExpr, ident"subscripts",
                      newTree(nnkPrefix, ident"@", arr)))
 
 
-proc buildYdbVar(args: seq[NimNode]): NimNode =
-  ## Compile-time equivalent of the former `seqToYdbVar`.
-  var
-    prefix: NimNode
-    name: NimNode
-    value: NimNode
-    typdesc: NimNode
-    subscripts: seq[NimNode]
-
-  if args.len == 1:
-    let a = args[0]
-    if a.kind == nnkStrLit:
-      let openPar = a.strVal.find('(')
-      if openPar != -1:
-        let closePar = a.strVal.rfind(')')
-        for idx in a.strVal[openPar + 1 ..< closePar].split(','):
-          subscripts.add(newLit(fasttrim(idx)))
-        name = newLit(a.strVal[0 ..< openPar])
-      elif a.strVal.len > 0 and a.strVal[0] in PREFIX_CHARS:
-        prefix = newLit($(a.strVal[0]))
-        name = a
-      else:
-        name = a
-    else:
-      name = a
-
-  elif args[0].kind == nnkStrLit and args[0].strVal.len > 0 and args[0].strVal[0] in PREFIX_CHARS:
-    prefix = args[0]
-    let arg = args[1]
-    if prefix.strVal == INDIRECTION:
-      # Indirection: the name (and possibly embedded subscripts) is resolved at runtime by `resolveVar`.
-      name = arg
-    else:
-      let pfx = prefix.strVal
-      if pfx.len > 0 and pfx[0] in {'+', '-'}:
-        name = concatStr(newLit(pfx[1..^1]), arg)
-      else:
-        name = concatStr(prefix, arg)
-
-    if args.len > 2 and args[^2].kind == nnkStrLit and args[^2].strVal == TYPEDESC:
-      typdesc = args[^1]
-      if subscripts.len == 0: subscripts = args[2 .. ^3]
-    elif args.len > 2 and args[^2].kind == nnkStrLit and args[^2].strVal == DATAVAL:
-      value = args[^1]
-      if subscripts.len == 0:
-        subscripts = args[2 .. ^3]
-      else:
-        subscripts = subscripts[0 .. ^3]
-    else:
-      if subscripts.len == 0: subscripts = args[2 .. ^1]
-
-  else:
-    # local variable (no prefix)
-    name = args[0]
-    if args.len > 2 and args[^2].kind == nnkStrLit and args[^2].strVal == DATAVAL:
-      value = args[^1]
-      if subscripts.len == 0: subscripts = args[1 .. ^3]
-    else:
-      subscripts = args[1 .. ^1]
-
-  makeYdbVar(prefix, name, value, typdesc, subscripts)
+proc varName(spec: VarSpec): NimNode =
+  ## The `name` field of the emitted `YdbVar`: the prefix is folded into the
+  ## name (`^` & "GBL" -> "^GBL"), an indirection name stays a runtime value.
+  if spec.prefix == nil: return spec.name
+  let pfx = spec.prefix.strVal
+  if pfx.len == 0 or pfx == INDIRECTION: return spec.name
+  if pfx[0] in {'+', '-'}:                             # `+^GBL`, `-localvar`
+    return concatStr(newLit(pfx[1..^1]), spec.name)
+  if spec.name.kind == nnkStrLit and spec.name.strVal.startsWith(pfx):
+    return spec.name        # a literal that already carries the prefix
+  concatStr(spec.prefix, spec.name)
 
 
-proc buildYdbVarList(args: seq[NimNode]): seq[NimNode] =
-  ## Compile-time equivalent of the former `seqToYdbVars`.
+proc buildVar(spec: VarSpec): NimNode =
+  ## `YdbVar(...)` object constructor for one variable.
+  var s = spec
+  if s.prefix == nil and s.subs.len == 0 and
+      s.name != nil and s.name.kind == nnkStrLit:
+    # A lone string literal carries the whole key: `Get "^GBL(1,2)"`
+    let str = s.name.strVal
+    let openPar = str.find('(')
+    if openPar != -1:
+      let closePar = str.rfind(')')
+      for idx in str[openPar + 1 ..< closePar].split(','):
+        s.subs.add(newLit(fasttrim(idx)))
+      s.name = newLit(str[0 ..< openPar])
+    elif str.len > 0 and str[0] in PREFIX_CHARS:
+      s.prefix = newLit($str[0])
+  makeYdbVar(s.prefix, varName(s), s.value, s.subs)
+
+
+proc buildVars(b: VarBuilder): NimNode =
+  ## `YdbVar(...)` for a single variable (no seq needed) or `@[..]` for several.
+  ## Attribute entries (`timeout=..`) are not variables and are skipped.
   var vars: seq[NimNode]
-  var
-    prefix: NimNode
-    name: NimNode
-    value: NimNode
-    subscripts: seq[NimNode]   # subscripts already attached to the variable
-    subs: seq[NimNode]         # pending bare subscripts (merged on FIELDMARK/VALUEMARK)
-    valueset: bool
-
-  proc flush() =
-    if subscripts.len == 0:
-      subscripts = subs
-    vars.add(makeYdbVar(prefix, name, value, nil, subscripts))
-    prefix = nil
-    name = nil
-    value = nil
-    subscripts = @[]
-    subs = @[]
-    valueset = false
-
-  var i = 0
-  while i < args.len:
-    let arg = args[i]
-    if arg.kind == nnkStrLit and arg.strVal == FIELDMARK:
-      flush()
-      inc i
-      continue
-    if arg.kind == nnkStrLit and arg.strVal == VALUEMARK:
-      if i + 1 >= args.len:
-        error("missing value after '='", arg)
-      value = args[i + 1]
-      valueset = true
-      subscripts.add(subs)
-      subs = @[]
-      inc i
-      continue
-
-    # Set the prefix field (1..2 bytes)
-    if name == nil and prefix == nil:
-      if arg.kind == nnkStrLit and
-          ((arg.strVal.len == 1 and arg.strVal[0] in PREFIX_CHARS) or
-           (arg.strVal.len == 2 and arg.strVal[0] in PREFIX_CHARS and arg.strVal[1] in PREFIX_CHARS)):
-        prefix = arg
-        inc i
-        continue
-
-    # Name assignment
-    if name == nil:
-      if prefix != nil and prefix.strVal == INDIRECTION:
-        # Indirection: resolved at runtime by `resolveVarPrefix`.
-        name = arg
-      else:
-        if prefix != nil and prefix.strVal.len > 0 and prefix.strVal[0] in {'+', '-'}:
-          name = concatStr(newLit(prefix.strVal[1..^1]), arg)
-        elif prefix != nil:
-          name = concatStr(prefix, arg)
-        else:
-          name = arg
-      inc i
-      continue
-
-    # Subscript (after the name)
-    if arg.kind == nnkStrLit and arg.strVal.startsWith(INDIRECTION_KEYS):
-      for s in stringToSeq(arg.strVal):
-        subs.add(newLit(s))
-    else:
-      if not valueset:
-        subs.add(arg)
-    inc i
-
-  if name != nil:
-    flush()
-
-  result = vars
-
-
-proc buildYdbVars(args: seq[NimNode]): NimNode =
-  ## `YdbVar(...)` for a single variable (no seq needed) or
-  ## `@[YdbVar(...), ...]` for several.
-  let vars = buildYdbVarList(args)
+  for spec in b.vars:
+    if not spec.isAttr: vars.add buildVar(spec)
   if vars.len == 1:
     return vars[0]
   var arr = newTree(nnkBracket)
   for v in vars:
     arr.add(v)
   newTree(nnkPrefix, ident"@", arr)
+
+
+proc parseSingleVar(node: NimNode): VarSpec =
+  ## The one variable of `Get`, `Data`, `Increment`, `Query`, `Order`, ...
+  var b = VarBuilder(single: true)
+  b.parseVar(node)
+  b.flush()
+  if b.vars.len != 1:
+    error("expected exactly one variable", node)
+  b.vars[0]
+
+
+proc parseStmts(body: NimNode): VarBuilder =
+  ## The variables of a `Set:`, `Kill:`, `Lock:`, ... statement.
+  result.parseVar(body)
+  result.flush()
+
+
+proc getApiName(basename: string; spec: var VarSpec): (string, bool) =
+  ## Compose the runtime proc name from the DSL postfix chain that `parseVar`
+  ## collected, e.g. `Get ^Seq(1).seqInt.gzip` -> `getxSEQINTGZIP`.
+  ## The compression postfix is collected separately and appended last, so it is
+  ## position-independent (`.seqInt.gzip` == `.gzip.seqInt`).
+  var apiName = basename & "x"
+  var secondArg: string
+  var reverse: bool
+  for i in countdown(spec.postfixes.high, 0):
+    let arg = spec.postfixes[i].toUpperAscii()
+    case arg
+    of KEY, KEYS, KV, SV, COUNT, VAL,
+       SEQSTRING, SEQINT, SEQFLOAT, SEQBOOL:
+      apiName.add(arg)
+    of REVERSE:
+      reverse = true
+    of GZIP, ZLIB, LZ4, ZSTD:
+      secondArg = arg
+    else:
+      error("unsupported postfix '" & arg & "'")
+  spec.postfixes.setLen(0)
+  if secondArg.len > 0:
+    apiName.add(secondArg)
+  (apiName, reverse)
 
 
 func getTimeout(arg: string): int =
@@ -861,9 +810,7 @@ proc datax*(ydbvar: YdbVar): int =
     ydb_data(keyOfResolved(ydbvar, false))
 
 macro Data*(body: untyped): untyped =
-    var args: seq[NimNode]
-    transform(body, args)
-    newCall(ident"datax", buildYdbVar(args))
+    newCall(ident"datax", buildVar(parseSingleVar(body)))
 
 #================
 # Get
@@ -1192,10 +1139,9 @@ proc getxzstd*(ydbvar: YdbVar): string =
 
 proc ydbRead(node: NimNode): NimNode =
     ## `^Global(..)` / `@var` -> `Get ^Global(..)` / `Get @var`
-    var args: seq[NimNode]
-    transform(node, args, @[DEFAULT])
-    let (typename, _) = getApiName("get", args)
-    newCall(ident(typename), buildYdbVar(args))
+    var spec = parseSingleVar(node)
+    let (apiName, _) = getApiName("get", spec)
+    newCall(ident(apiName), buildVar(spec))
 
 proc getRead(node: NimNode): NimNode =
     ## The emitted read for `node` (read + value ops), or nil when `node` is
@@ -1243,9 +1189,7 @@ proc killnodex*(ydbvar: YdbVar) =
     ydb_delete(keyOfResolved(ydbvar, true), YDB_DEL_NODE)
 
 macro Killnode*(body: untyped): untyped =
-    var args: seq[NimNode]
-    processStmtList(body)
-    newCall(ident"killnodex", buildYdbVars(args))
+    newCall(ident"killnodex", buildVars(parseStmts(body)))
 
 
 #================
@@ -1259,9 +1203,7 @@ proc killx*(ydbvar: YdbVar) =
     ydb_delete(keyOfResolved(ydbvar, true), YDB_DEL_TREE)
 
 macro Kill*(body: untyped): untyped =
-    var args: seq[NimNode]
-    processStmtList(body)
-    newCall(ident"killx", buildYdbVars(args))
+    newCall(ident"killx", buildVars(parseStmts(body)))
 
 
 #================
@@ -1277,9 +1219,7 @@ proc delexclx*(ydbvar: YdbVar) =
     ydb_delete_excl(@[resolvedName(ydbvar)])
 
 macro Delexcl*(body: untyped): untyped =
-    var args: seq[NimNode]
-    processStmtList(body)
-    newCall(ident"delexclx", buildYdbVars(args))
+    newCall(ident"delexclx", buildVars(parseStmts(body)))
 
 
 #================
@@ -1290,9 +1230,7 @@ proc incrementx*(ydbvar: YdbVar): int =
     ydb_increment(keyOfResolved(ydbvar, false), inc)
 
 macro Increment*(body: untyped): untyped =
-    var args: seq[NimNode]
-    transform(body, args, @[BY])
-    newCall(ident"incrementx", buildYdbVar(args))
+    newCall(ident"incrementx", buildVar(parseSingleVar(body)))
 
 
 #================
@@ -1319,10 +1257,8 @@ proc lockx*(initialTimeout: int, ydbvars: seq[YdbVar]) =
     var decvars: seq[YdbVar]
 
     template handleVar(v: YdbVar) =
-        # timeout from Lock: ^GBL, timeout=12345
-        if v.name == DATAVAL:
-            discard
-        elif v.name == TIMEOUT and v.value != "":
+        # `Lock:` block with `timeout = 0.002` on its own line
+        if v.name == TIMEOUT and v.value != "":
             timeout = getTimeout(v.value)
         elif v.prefix.len > 0 and v.prefix[0] in {'+', '-'}:
             if v.prefix[0] == '+': incvars.add(v)
@@ -1359,15 +1295,13 @@ proc lockx*(initialTimeout: int, ydbvar: YdbVar) =
     lockx(initialTimeout, @[ydbvar])
 
 macro Lock*(body: untyped): untyped =
-    var args: seq[NimNode]
-    processStmtList(body)
-    # timeout is passed as a plain int argument (extracted from the DATAVAL marker)
-    var timeoutArg: NimNode
-    if args.len > 2 and args[^2].kind == nnkStrLit and args[^2].strVal == DATAVAL:
-        timeoutArg = newCall(ident"getTimeout", args[^1])
-    else:
-        timeoutArg = newLit(YDB_LOCK_TIMEOUT)
-    newCall(ident"lockx", timeoutArg, buildYdbVars(args))
+    let b = parseStmts(body)
+    # `timeout=..` is an attribute of the last entry, not a lock variable; it is
+    # passed as a plain int argument.
+    var timeoutArg: NimNode = newLit(YDB_LOCK_TIMEOUT)
+    if b.vars.len > 1 and b.vars[^1].isAttr and b.vars[^1].name.strVal == TIMEOUT:
+        timeoutArg = newCall(bindSym"getTimeout", b.vars[^1].value)
+    newCall(ident"lockx", timeoutArg, buildVars(b))
 
 
 #================
@@ -1383,9 +1317,7 @@ proc setx*(ydbvar: YdbVar) =
 macro Set*(body: untyped): untyped =
     # Set MUST be used in the form 'Set: <varname> = <value>'
     # The Nim compiler will not allow 'Set <varname> = <value>'
-    var args: seq[NimNode]
-    processStmtList(body)
-    newCall(ident"setx", buildYdbVars(args))
+    newCall(ident"setx", buildVars(parseStmts(body)))
 
 # ==========================================================
 # ydb: block - `^Global(subscripts)` / `@indirection` without Get/Set
@@ -1430,11 +1362,11 @@ proc rewriteYdb(node: NimNode): NimNode
 
 proc ydbWrite(node: NimNode): NimNode =
     ## `^Global(..) = value` / `@var = value` -> `Set: ...`
-    var args: seq[NimNode]
-    transform(node[0], args)                                   # lhs
-    args.add(newLit(VALUEMARK))
-    args.add(newCall(ident"$", rewriteYdb(node[1])))           # rhs (may read too)
-    newCall(ident"setx", buildYdbVars(args))
+    var b: VarBuilder
+    b.parseVar(node[0])                                        # lhs
+    b.cur.value = newCall(ident"$", rewriteYdb(node[1]))       # rhs (may read too)
+    b.flush()
+    newCall(ident"setx", buildVars(b))
 
 proc rewriteYdb(node: NimNode): NimNode =
     ## Recursively replaces `^Global(..)` reads/writes in an expression tree.
@@ -1780,7 +1712,7 @@ proc QueryxCOUNT*(isReverse: static bool, ydbvar: YdbVar): int =
 # ----------------------------------------
 func isLiteralSubscript(node: NimNode): bool =
     ## `true` for a subscript written as a literal in the DSL: `"M"`, `4711`,
-    ## `1.5`. Numbers arrive as `$(4711)` from `transformCallNode`, variables and
+    ## `1.5`. Numbers arrive as `$(4711)` from `addSub`, variables and
     ## other expressions stay calls/idents.
     case node.kind
     of nnkStrLit, nnkRStrLit, nnkIntLit, nnkFloatLit, nnkCharLit:
@@ -1903,10 +1835,9 @@ proc traversalCall(body: NimNode; basename: string;
     ## address the node whose children are walked, unless a range already marks
     ## the level that is walked.
     var fromN, toN, patternN: NimNode
-    var args: seq[NimNode]
-    transform(stripRange(stripFilter(body, patternN), true, fromN, toN), args)
-    let (apiName, reverse) = getApiName(basename, args)
-    var ydbvar = buildYdbVar(args)
+    var spec = parseSingleVar(stripRange(stripFilter(body, patternN), true, fromN, toN))
+    let (apiName, reverse) = getApiName(basename, spec)
+    var ydbvar = buildVar(spec)
     if fromN != nil:
         ydbvar = withRange(ydbvar, fromN, toN)
     elif implicitChildLevel:
@@ -2027,8 +1958,17 @@ proc callmx*(args: varargs[string]): string =
 
 
 macro CallM*(body: untyped): untyped =
+    ## `CallM: routine(arg, ...)` - the routine name and the arguments as strings.
+    ## A `CallM:` block always arrives as a one statement `StmtList`.
+    var call = body
+    if call.kind == nnkStmtList and call.len == 1: call = call[0]
+    if call.kind notin {nnkCall, nnkCommand} or call.len == 0 or
+        call[0].kind notin {nnkIdent, nnkSym}:
+      error("CallM expects 'CallM: routine(arg, ...)'", body)
     var args: seq[NimNode]
-    processStmtList(body)
+    args.add(newLit(call[0].strVal))
+    for i in 1 ..< call.len:
+        args.add(newCall(ident"$", call[i]))
     newCall(ident"callmx", args)
 
 
