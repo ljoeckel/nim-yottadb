@@ -1508,68 +1508,137 @@ func filterLevel(v: YdbVar): int {.inline.} =
   if v.hasFilter: v.filterLevel else: rangeLevel(v)
 
 # --------------------
-# Query Iterators
+# Traversal engine (shared by `Query`/`Order` and their iterators)
 # --------------------
-# `cur` is a reusable key cursor: `ydb_node_next` / `ydb_node_previous`
-# advance it in place, so no key has to be rebuilt per node.
-template walkNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
+# `Query`/`QueryItr` walk *nodes* (`ydb_node_next`/`_previous`), `Order`/
+# `OrderItr` walk the subscripts of a single level (`ydb_subscript_next`/
+# `_previous`). Both need the same scaffolding: a start key taken from a
+# `from -> to` range, a stop key that ends the walk right after the range, and
+# an `rx".."` filter that rejects keys. `Walker` owns that state, `stepNode`
+# and `stepSub` perform one step and absorb the range/filter bookkeeping.
+
+type
+  WalkMode = enum
+    wmNode,       ## `ydb_node_next` / `ydb_node_previous`
+    wmSubscript   ## `ydb_subscript_next` / `ydb_subscript_previous`
+
+  Walker = object
+    cur: YdbKey              ## cursor: `ydb_*_next` advances it in place
+    level: int               ## level the range and the `rx".."` filter apply to
+    stopAt: string           ## first key beyond the range, "" = no range end
+    nextSub: string          ## subscript found by the last `stepSub`
+    matcher: regexlib.Regex2
+    hasRange: bool
+    hasFilter: bool
+    started: bool
+
+proc initWalker(w: var Walker; ydbvar: YdbVar; mode: static WalkMode;
+                reverse: static bool) =
+  ## Position `w.cur` at the start key of the walk.
+  ## Takes `w` by `var` on purpose: returning a `Walker` by value would copy the
+  ## embedded `YdbKey` (and rebuild its 31 subscript buffers) on every call.
   let v = resolveVar(ydbvar)
-  var cur {.inject.} = initYdbKey(v.name, v.subscripts)
-  let level = filterLevel(v)
-  if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
-  let stopAt = rangeStopAt(v, reverse)
-  var matcher: regexlib.Regex2
-  if v.hasFilter: matcher = regexlib.re2(v.pattern)
-  var started = false
-  template outOfRange(): bool =
-    v.hasRange and cur.nsubs > level and cur.subscript(level) == stopAt
-  template filtered(): bool =
-    v.hasFilter and cur.nsubs > level and
-      not regexlib.contains(cur.subscript(level), matcher)
+  w.cur = initYdbKey(v.name, v.subscripts)
+  w.level =
+    when mode == wmNode: filterLevel(v)
+    else: rangeLevel(v)
+  w.hasRange = v.hasRange
+  w.hasFilter = v.hasFilter
+  w.stopAt = rangeStopAt(v, reverse)
+  if v.hasFilter: w.matcher = regexlib.re2(v.pattern)
+  if v.hasRange:
+    w.cur.setSub(w.level, rangeStart(v, reverse))
+  elif mode == wmSubscript and v.autoChildren and ydb_data(w.cur) >= 10:
+    # The literal subscript addresses a node: walk its children. A key without
+    # children stays the start point of the level (`$ORDER` semantics).
+    w.cur.addSub(EMPTY_STRING)
+
+proc pastRangeEnd(w: var Walker): bool {.inline.} =
+  ## Cursor left the `from -> to` range (node walk).
+  w.hasRange and w.cur.nsubs > w.level and w.cur.subscript(w.level) == w.stopAt
+
+proc nodeFiltered(w: var Walker): bool {.inline.} =
+  ## Cursor key rejected by the `rx".."` filter (node walk).
+  w.hasFilter and w.cur.nsubs > w.level and
+    not regexlib.contains(w.cur.subscript(w.level), w.matcher)
+
+proc stepNode(w: var Walker; reverse: static bool): int =
+  ## Advance to the next node, skipping nodes outside the range and nodes the
+  ## filter rejects.
   template rawStep(): int =
     # A range includes its start key, which `ydb_node_next` would skip.
-    if v.hasRange and not started:
-      started = true
-      if ydb_data(cur) mod 10 == 1: YDB_OK
-      else: (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
+    if w.hasRange and not w.started:
+      w.started = true
+      if ydb_data(w.cur) mod 10 == 1: YDB_OK
+      else: (when reverse: ydb_node_previous(w.cur) else: ydb_node_next(w.cur))
     else:
-      (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
-  template step(): int =
-    # Skip nodes outside the range and nodes the filter rejects.
-    block:
-      var rc = rawStep()
-      while rc == YDB_OK and (outOfRange() or filtered()):
-        if outOfRange():
-          rc = YDB_ERR_NODEEND
-          break
-        rc = rawStep()
-      rc
-  var rc {.inject.} = step()
+      (when reverse: ydb_node_previous(w.cur) else: ydb_node_next(w.cur))
+  result = rawStep()
+  while result == YDB_OK and (pastRangeEnd(w) or nodeFiltered(w)):
+    if pastRangeEnd(w):
+      result = YDB_ERR_NODEEND
+      break
+    result = rawStep()
+
+proc stepSub(w: var Walker; reverse: static bool): int =
+  ## Advance to the next subscript of the walked level, stopping at the range
+  ## end and skipping keys the filter rejects.
+  template rawStep(): int =
+    # A range includes its start key, which `$ORDER` would skip.
+    if w.hasRange and not w.started:
+      w.started = true
+      if ydb_data(w.cur) != 0:
+        w.nextSub = w.cur.subscript(w.level)
+        YDB_OK
+      else:
+        (when reverse: ydb_subscript_previous(w.cur, w.nextSub)
+         else: ydb_subscript_next(w.cur, w.nextSub))
+    else:
+      (when reverse: ydb_subscript_previous(w.cur, w.nextSub)
+       else: ydb_subscript_next(w.cur, w.nextSub))
+  result = rawStep()
+  while result == YDB_OK and
+      ((w.hasRange and w.nextSub == w.stopAt) or
+       (w.hasFilter and not regexlib.contains(w.nextSub, w.matcher))):
+    if w.hasRange and w.nextSub == w.stopAt:
+      result = YDB_ERR_NODEEND
+      break
+    result = rawStep()
+
+
+# --------------------
+# Query Iterators
+# --------------------
+template walkNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
+  ## Iterate the nodes of `ydbvar`; `w.cur` is the key of the current node.
+  var w {.inject.}: Walker
+  initWalker(w, ydbvar, wmNode, reverse)
+  var rc = stepNode(w, reverse)
   while rc == YDB_OK:
     body
-    rc = step()
+    rc = stepNode(w, reverse)
 
 # returns ^global(key,..)
 iterator QueryItrx*(reverse: static bool, ydbvar: YdbVar): string =
   walkNodes(reverse, ydbvar):
-    yield keysToString(cur)
+    yield keysToString(w.cur)
 
 # returns @["1"], @["2"], ...
 iterator QueryItrxKEYS*(reverse: static bool, ydbvar: YdbVar): seq[string] =
   walkNodes(reverse, ydbvar):
-    yield cur.toSeq()
+    yield w.cur.toSeq()
 
 iterator QueryItrxKV*(reverse: static bool, ydbvar: YdbVar): (string, string) =
   walkNodes(reverse, ydbvar):
-    yield(keysToString(cur), ydb_get(cur))
+    yield(keysToString(w.cur), ydb_get(w.cur))
 
 iterator QueryItrxSV*(reverse: static bool, ydbvar: YdbVar): (seq[string], string) =
   walkNodes(reverse, ydbvar):
-    yield (cur.toSeq(), ydb_get(cur))
+    yield (w.cur.toSeq(), ydb_get(w.cur))
 
 iterator QueryItrxVAL*(reverse: static bool, ydbvar: YdbVar): string =
   walkNodes(reverse, ydbvar):
-    yield ydb_get(cur)
+    yield ydb_get(w.cur)
 
 iterator QueryItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
   var cnt = 0
@@ -1582,74 +1651,40 @@ iterator QueryItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
 # Order Iterators
 # --------------------
 template walkOrderNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
-  let v = resolveVar(ydbvar)
-  var cur {.inject.} = initYdbKey(v.name, v.subscripts)
-  let level = rangeLevel(v)
-  if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
-  elif v.autoChildren and ydb_data(cur) >= 10:
-    # The literal subscript addresses a node: walk its children. A key without
-    # children stays the start point of the level (`$ORDER` semantics).
-    cur.addSub(EMPTY_STRING)
-  let stopAt = rangeStopAt(v, reverse)
-  var matcher: regexlib.Regex2
-  if v.hasFilter: matcher = regexlib.re2(v.pattern)
-  var nextSub: string
-  var started = false
-  template rawStep(): int =
-    # A range includes its start key, which `$ORDER` would skip.
-    if v.hasRange and not started:
-      started = true
-      if ydb_data(cur) != 0:
-        nextSub = cur.subscript(level)
-        YDB_OK
-      else:
-        (when reverse: ydb_subscript_previous(cur, nextSub)
-         else: ydb_subscript_next(cur, nextSub))
-    else:
-      (when reverse: ydb_subscript_previous(cur, nextSub)
-       else: ydb_subscript_next(cur, nextSub))
-  template step(): int =
-    # Stop at the range end, skip keys the filter rejects.
-    block:
-      var rc = rawStep()
-      while rc == YDB_OK and ((v.hasRange and nextSub == stopAt) or
-                              (v.hasFilter and not regexlib.contains(nextSub, matcher))):
-        if v.hasRange and nextSub == stopAt:
-          rc = YDB_ERR_NODEEND
-          break
-        rc = rawStep()
-      rc
-  while true:
-    let rc = step()
-    if rc != YDB_OK: break
-    cur.key = nextSub
+  ## Iterate the subscripts of the walked level; `w.nextSub` is the current
+  ## subscript and `w.cur` the key that addresses it.
+  var w {.inject.}: Walker
+  initWalker(w, ydbvar, wmSubscript, reverse)
+  var rc = stepSub(w, reverse)
+  while rc == YDB_OK:
     body
+    rc = stepSub(w, reverse)
 
 # `OrderItr` yields the next *subscript* of the walked level (`$ORDER`);
 # `OrderItr.key` yields the full subscripted key instead.
 iterator OrderItrx*(reverse: static bool, ydbvar: YdbVar): string =
   walkOrderNodes(reverse, ydbvar):
-    yield cur.key
+    yield w.nextSub
 
 iterator OrderItrxKEYS*(reverse: static bool, ydbvar: YdbVar): seq[string] =
   walkOrderNodes(reverse, ydbvar):
-    yield cur.toSeq()
+    yield w.cur.toSeq()
 
 iterator OrderItrxVAL*(reverse: static bool, ydbvar: YdbVar): string =
   walkOrderNodes(reverse, ydbvar):
-    yield ydb_get(cur)
+    yield ydb_get(w.cur)
 
 iterator OrderItrxKV*(reverse: static bool, ydbvar: YdbVar): (string, string) =
   walkOrderNodes(reverse, ydbvar):
-    yield (cur.key, ydb_get(cur))
+    yield (w.nextSub, ydb_get(w.cur))
 
 iterator OrderItrxSV*(reverse: static bool, ydbvar: YdbVar): (seq[string], string) =
   walkOrderNodes(reverse, ydbvar):
-    yield (cur.toSeq(), ydb_get(cur))
+    yield (w.cur.toSeq(), ydb_get(w.cur))
 
 iterator OrderItrxKEY*(reverse: static bool, ydbvar: YdbVar): string =
   walkOrderNodes(reverse, ydbvar):
-    yield keysToString(cur)
+    yield keysToString(w.cur)
 
 iterator OrderItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
   var cnt = 0
@@ -1670,54 +1705,24 @@ type QueryType = enum
     qtValue
 
 template walkQ[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T =
-    let v = resolveVar(ydbvar)
-    var cur = initYdbKey(v.name, v.subscripts)
-    let level = filterLevel(v)
-    if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
-    let stopAt = rangeStopAt(v, reverse)
-    var matcher: regexlib.Regex2
-    if v.hasFilter: matcher = regexlib.re2(v.pattern)
-    var started = false
-    template outOfRange(): bool =
-        v.hasRange and cur.nsubs > level and cur.subscript(level) == stopAt
-    template filtered(): bool =
-        v.hasFilter and cur.nsubs > level and
-            not regexlib.contains(cur.subscript(level), matcher)
-    template rawStep(): int =
-        if v.hasRange and not started:
-            started = true
-            if ydb_data(cur) mod 10 == 1: YDB_OK
-            else: (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
-        else:
-            (when reverse: ydb_node_previous(cur) else: ydb_node_next(cur))
-    template step(): int =
-        # Skip nodes outside the range and nodes the filter rejects.
-        block:
-            var rc = rawStep()
-            while rc == YDB_OK and (outOfRange() or filtered()):
-                if outOfRange():
-                    rc = YDB_ERR_NODEEND
-                    break
-                rc = rawStep()
-            rc
+    ## First result (or count) of a node walk - the `Query` procs.
+    var w: Walker
+    initWalker(w, ydbvar, wmNode, reverse)
     when qt == qtnext:
-        if step() == YDB_OK: keysToString(cur)
+        if stepNode(w, reverse) == YDB_OK: keysToString(w.cur)
         else: EMPTY_STRING
-    elif qt  == qtCount:
-        var cnt = 0
-        while step() == YDB_OK:
-            inc cnt
-        cnt
+    elif qt == qtCount:
+        while stepNode(w, reverse) == YDB_OK:
+            inc result
+        result
     elif qt == qtKeys:
-        if step() == YDB_OK: cur.toSeq()
+        if stepNode(w, reverse) == YDB_OK: w.cur.toSeq()
         else: EMPTY_KEYS
     elif qt == qtKv:
-        if step() == YDB_OK:
-            (keysToString(cur), ydb_get(cur))
-        else:
-            (EMPTY_STRING, EMPTY_STRING)
+        if stepNode(w, reverse) == YDB_OK: (keysToString(w.cur), ydb_get(w.cur))
+        else: (EMPTY_STRING, EMPTY_STRING)
     elif qt == qtValue:
-        if step() == YDB_OK: ydb_get(cur)
+        if stepNode(w, reverse) == YDB_OK: ydb_get(w.cur)
         else: EMPTY_STRING
     else:
         default(T)
@@ -1727,58 +1732,27 @@ template walkQ[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
 # Order template and procs
 # ---------------------------------- 
 template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T =
-    let v = resolveVar(ydbvar)
-    var cur = initYdbKey(v.name, v.subscripts)
-    let level = rangeLevel(v)
-    if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
-    let stopAt = rangeStopAt(v, reverse)
-    var matcher: regexlib.Regex2
-    if v.hasFilter: matcher = regexlib.re2(v.pattern)
-    var nextSub: string
-    var started = false
-    template rawStep(): int =
-        # A range includes its start key, which `$ORDER` would skip.
-        if v.hasRange and not started:
-            started = true
-            if ydb_data(cur) != 0:
-                nextSub = cur.subscript(level)
-                YDB_OK
-            else:
-                (when reverse: ydb_subscript_previous(cur, nextSub)
-                 else: ydb_subscript_next(cur, nextSub))
-        else:
-            (when reverse: ydb_subscript_previous(cur, nextSub)
-             else: ydb_subscript_next(cur, nextSub))
-    template step(): int =
-        # Stop at the range end, skip keys the filter rejects.
-        block:
-            var rc = rawStep()
-            while rc == YDB_OK and ((v.hasRange and nextSub == stopAt) or
-                                    (v.hasFilter and not regexlib.contains(nextSub, matcher))):
-                if v.hasRange and nextSub == stopAt:
-                    rc = YDB_ERR_NODEEND
-                    break
-                rc = rawStep()
-            rc
+    ## First result (or count) of a subscript walk - the `Order` procs.
+    var w: Walker
+    initWalker(w, ydbvar, wmSubscript, reverse)
     when qt == qtnext:
-        let rc = step()
-        if rc == YDB_OK: nextSub
+        if stepSub(w, reverse) == YDB_OK: w.nextSub
         else: EMPTY_STRING
     elif qt == qtCount:
-        while step() == YDB_OK:
+        while stepSub(w, reverse) == YDB_OK:
             inc result
         result
     elif qt == qtKeys:
-        if step() == YDB_OK: cur.toSeq()
+        if stepSub(w, reverse) == YDB_OK: w.cur.toSeq()
         else: EMPTY_KEYS
     elif qt == qtKey:
-        if step() == YDB_OK: keysToString(cur)
+        if stepSub(w, reverse) == YDB_OK: keysToString(w.cur)
         else: EMPTY_STRING
     elif qt == qtValue:
-        if step() == YDB_OK: ydb_get(cur)
+        if stepSub(w, reverse) == YDB_OK: ydb_get(w.cur)
         else: EMPTY_STRING
     elif qt == qtKv:
-        if step() == YDB_OK: (nextSub, ydb_get(cur))
+        if stepSub(w, reverse) == YDB_OK: (w.nextSub, ydb_get(w.cur))
         else: (EMPTY_STRING, EMPTY_STRING)
     else:
         default(T)
