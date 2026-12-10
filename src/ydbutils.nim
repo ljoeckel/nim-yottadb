@@ -284,6 +284,8 @@ proc countKeys*(gbl: string): DBStats =
 proc countGlobalDetail*(gbl: string): DBStats =
     let global = if gbl.startsWith("^"): gbl else: "^" & gbl
     result.global = global
+    result.minkey = int.high
+    result.minvalue = int.high
     let duration = timed_execute:
         for cnt in OrderItr @global.count:
             result.orderCnt = cnt
@@ -297,8 +299,3 @@ proc countGlobalDetail*(gbl: string): DBStats =
             result.maxkey = max(result.maxkey, key.len)
             result.maxvalue = max(result.maxvalue, value.len)
     result.duration = duration
-
-
-if isMainModule:
-    let info = countGlobalDetail("^City")
-    echo info

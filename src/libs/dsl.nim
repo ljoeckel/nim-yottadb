@@ -1,6 +1,5 @@
 import macros
 import std/strutils
-import std/strformat
 import std/[json]
 import libs/ydbtypes
 import libs/ydbimpl
@@ -195,6 +194,13 @@ func needsNormalization(v: YdbVar): bool {.inline.} =
   false
 
 
+func resolvedName(v: YdbVar): string {.inline.} =
+  ## Variable name with an `@indirection` name resolved (`Delexcl` needs names,
+  ## not keys, so it cannot use `keyOfResolved`).
+  if needsNormalization(v): resolveVarPrefix(v).name
+  else: v.name
+
+
 proc getApiName(basename: string; args: var seq[NimNode]): (string, bool) =
   ## Compose the runtime proc name from the trailing `.postfix` pairs that
   ## `transform` appended as (`TYPEDESC`, `$postfix`), e.g. for
@@ -219,7 +225,7 @@ proc getApiName(basename: string; args: var seq[NimNode]): (string, bool) =
     of GZIP, ZLIB, LZ4, ZSTD:
       secondArg = arg
     else:
-      raise newException(YdbError, fmt"Unsupported postfix '{arg}'")
+      error("unsupported postfix '" & arg & "'", args[i])
     dec i, 2
 
   args.setLen(i + 1)
@@ -411,10 +417,10 @@ template transformCallNode(node: NimNode) =
     of nnkIdent, nnkInfix, nnkDotExpr, nnkIntLit, nnkFloatLit, nnkCharLit, nnkBracketExpr:
         args.add(newCall(ident"$", node))
     else:
-        raise newException(Exception, "transformCallNode: node.kind:" & $node.kind & " not supported! node=" & repr(node))
+        error("unsupported subscript expression: " & $node.kind, node)
 
 
-func transform(node: NimNode, args: var seq[NimNode], attributes: seq[string] = @[]) =
+proc transform(node: NimNode, args: var seq[NimNode], attributes: seq[string] = @[]) =
     case node.kind
     of nnkTupleConstr:        
         for i in 0..<node.len:
@@ -480,7 +486,7 @@ func transform(node: NimNode, args: var seq[NimNode], attributes: seq[string] = 
             else:
                 transform(node[i], args, attributes)
     else:
-        raise newException(Exception, "Unsupported node.kind:" & $node.kind)
+        error("unsupported node kind: " & $node.kind, node)
 
 
 template processStmtList(body: NimNode) =
@@ -629,6 +635,8 @@ proc buildYdbVarList(args: seq[NimNode]): seq[NimNode] =
       inc i
       continue
     if arg.kind == nnkStrLit and arg.strVal == VALUEMARK:
+      if i + 1 >= args.len:
+        error("missing value after '='", arg)
       value = args[i + 1]
       valueset = true
       subscripts.add(subs)
@@ -688,21 +696,18 @@ proc buildYdbVars(args: seq[NimNode]): NimNode =
 
 
 func getTimeout(arg: string): int =
+    ## `timeout=..` of a `Lock`: seconds with fraction (`2.5`) or an integer
+    ## (`< YDB_LOCK_TIMEOUT`). Invalid values and 0 mean "use the default".
     result = YDB_LOCK_TIMEOUT
-    if arg.contains('.'):
-      try: # float numeric timeout value?
-        let f = parseFloat(arg)
-        if f <= 2.147:
-          result = (f * 1000000000).int
-      except:
-        discard
-    else:
-      try:  # int numeric timeout value?
-        let i = parseFastInt(arg)
-        if i <= YDB_LOCK_TIMEOUT:
-          result = i
-      except:
-        discard
+    try:
+      if arg.contains('.'):
+        let nsec = parseFloat(arg) * 1_000_000_000
+        if nsec <= 2.147e9: result = nsec.int
+      else:
+        let millis = parseFastInt(arg)
+        if millis <= YDB_LOCK_TIMEOUT: result = millis
+    except:
+      discard
     if result == 0: result = YDB_LOCK_TIMEOUT
 
 # ----------------------------------------
@@ -1092,21 +1097,36 @@ proc parseStringsFast(s: string): seq[string] =
         i = b + 1
 
 
-proc parseSeq[T](algo: string, ydbvar: YdbVar, uncompress: bool = false): seq[T] =
-    var dbdata: string
-    if algo == "lz4":
-        dbdata = if uncompress: lz4.uncompress(getx(ydbvar)) else: getx(ydbvar)
+proc uncompressZstd(data: string): string =
+    ## `zstd` hands out a raw buffer that has to be copied and freed by us.
+    var dctx = new_decompress_context()
+    let buf = decompress(dctx, data)
+    if buf.len > 0:
+        result = newString(buf.len)
+        copyMem(result[0].addr, buf[0].unsafeAddr, buf.len)
+    discard free_context(dctx)
+
+
+proc uncompressData*(algo: static string, data: string): string =
+    ## Decompress `data` with the algorithm named by a DSL postfix
+    ## (`.gzip`, `.zlib`, `.lz4`, `.zstd`). `algo` is a compile-time constant,
+    ## so an unsupported name is a compile error instead of a silent fallback.
+    when algo in ["gzip", "zlib"]:
+        zippy.uncompress(data)
+    elif algo == "lz4":
+        lz4.uncompress(data)
     elif algo == "zstd":
-        if uncompress: 
-            var dctx = new_decompress_context()
-            let buf = decompress(dctx, getx(ydbvar))
-            dbdata = newString(buf.len)
-            copyMem(dbdata[0].addr, buf[0].unsafeAddr, buf.len)    
-            discard free_context(dctx)
-        else:
-            dbdata = getx(ydbvar)
+        uncompressZstd(data)
     else:
-        dbdata = if uncompress: zippy.uncompress(getx(ydbvar)) else: getx(ydbvar)
+        {.error: "unsupported compression algorithm".}
+
+
+proc parseSeq[T](algo: static string, ydbvar: YdbVar): seq[T] =
+    ## Read the value of `ydbvar` and parse it into a seq; `algo` is the
+    ## compression postfix (`""` = plain value).
+    let dbdata =
+        when algo.len == 0: getx(ydbvar)
+        else: uncompressData(algo, getx(ydbvar))
 
     when T is string:
         result = parseStringsFast(dbdata)
@@ -1120,59 +1140,55 @@ proc parseSeq[T](algo: string, ydbvar: YdbVar, uncompress: bool = false): seq[T]
         result = parseSeqTokens[T](dbdata)
 
 
-# The second parameter is the short postfix token used in the macro name:
-# .seqString -> getxSEQSTRING, .seqInt -> getxSEQINT, etc.
-template defineGetSeq(typeName, alias: untyped) =
+# The generated proc name is composed of the postfix tokens: `.seqString` ->
+# `getxseqString`, `.seqInt.gzip` -> `getxseqIntGzip`, ... (Nim compares
+# identifiers case-insensitively, so `getxSEQSTRINGGZIP` finds them.)
+template defineGetSeq(typeName: untyped) =
   proc `getxseq typename`*(ydbvar: YdbVar): seq[typeName] =
     parseSeq[typeName]("", ydbvar)
   # Postfix: .seqString.gzip / .seqInt.gzip / ...
-  proc `getxseq typeName gzip`*(ydbvar: YdbVar): seq[typeName] =    
-    parseSeq[typeName]("gzip", ydbvar, uncompress=true)
-  # Postfix: .seqString.zlib / .seqInt.zlib / ...    
-  proc `getxseq typeName zlib`*(ydbvar: YdbVar): seq[typeName] =    
-    parseSeq[typeName]("zlib", ydbvar, uncompress=true)
-  proc `getxseq typeName lz4`*(ydbvar: YdbVar): seq[typeName] =    
-    parseSeq[typeName]("lz4", ydbvar, uncompress=true)
-  proc `getxseq typeName zstd`*(ydbvar: YdbVar): seq[typeName] =    
-    parseSeq[typeName]("zstd", ydbvar, uncompress=true)
+  proc `getxseq typeName gzip`*(ydbvar: YdbVar): seq[typeName] =
+    parseSeq[typeName]("gzip", ydbvar)
+  # Postfix: .seqString.zlib / .seqInt.zlib / ...
+  proc `getxseq typeName zlib`*(ydbvar: YdbVar): seq[typeName] =
+    parseSeq[typeName]("zlib", ydbvar)
+  proc `getxseq typeName lz4`*(ydbvar: YdbVar): seq[typeName] =
+    parseSeq[typeName]("lz4", ydbvar)
+  proc `getxseq typeName zstd`*(ydbvar: YdbVar): seq[typeName] =
+    parseSeq[typeName]("zstd", ydbvar)
 
-defineGetSeq(string, str)
-defineGetSeq(int, int)
-defineGetSeq(float, float)
-defineGetSeq(bool, bool)
+defineGetSeq(string)
+defineGetSeq(int)
+defineGetSeq(float)
+defineGetSeq(bool)
 
 
 # --- Decompression, string level
 # Counterparts of the yottadb.gzip/zlib/lz4/zstd compression procs.
 
 proc decompressGzip*(data: string): string =
-    zippy.uncompress(data)
+    uncompressData("gzip", data)
 
 proc decompressZlib*(data: string): string =
-    zippy.uncompress(data)
+    uncompressData("zlib", data)
 
 proc decompressLz4*(data: string): string =
-    lz4.uncompress(data)
+    uncompressData("lz4", data)
 
 proc decompressZstd*(data: string): string =
-    var dctx = new_decompress_context()
-    let buf = decompress(dctx, data)
-    result = newString(buf.len)
-    if buf.len > 0:
-        copyMem(result[0].addr, buf[0].unsafeAddr, buf.len)
-    discard free_context(dctx)
+    uncompressData("zstd", data)
 
 proc getxgzip*(ydbvar: YdbVar): string =
-    decompressGzip(getx(ydbvar))
+    uncompressData("gzip", getx(ydbvar))
 
 proc getxzlib*(ydbvar: YdbVar): string =
-    decompressZlib(getx(ydbvar))
+    uncompressData("zlib", getx(ydbvar))
 
 proc getxlz4*(ydbvar: YdbVar): string =
-    decompressLz4(getx(ydbvar))
+    uncompressData("lz4", getx(ydbvar))
 
 proc getxzstd*(ydbvar: YdbVar): string =
-    decompressZstd(getx(ydbvar))
+    uncompressData("zstd", getx(ydbvar))
 
 proc ydbRead(node: NimNode): NimNode =
     ## `^Global(..)` / `@var` -> `Get ^Global(..)` / `Get @var`
@@ -1252,21 +1268,13 @@ macro Kill*(body: untyped): untyped =
 # Delexcl
 #================
 proc delexclx*(ydbvars: seq[YdbVar]) =
-    var names: seq[string]
+    var names = newSeqOfCap[string](ydbvars.len)
     for ydbvar in ydbvars:
-        if needsNormalization(ydbvar):
-            names.add(resolveVarPrefix(ydbvar).name)
-        else:
-            names.add(ydbvar.name)
+        names.add(resolvedName(ydbvar))
     ydb_delete_excl(names)
 
 proc delexclx*(ydbvar: YdbVar) =
-    var names: seq[string]
-    if needsNormalization(ydbvar):
-        names.add(resolveVarPrefix(ydbvar).name)
-    else:
-        names.add(ydbvar.name)
-    ydb_delete_excl(names)
+    ydb_delete_excl(@[resolvedName(ydbvar)])
 
 macro Delexcl*(body: untyped): untyped =
     var args: seq[NimNode]
@@ -1293,20 +1301,12 @@ macro Increment*(body: untyped): untyped =
 proc lockdecrx(timeout: int, ydbvars: seq[YdbVar]) =
     # Decrement Lock count for variable
     for ydbvar in ydbvars:
-        if needsNormalization(ydbvar):
-            let v = resolveVarPrefix(ydbvar)
-            ydb_lock_decr(keyOf(v))
-        else:
-            ydb_lock_decr(keyOf(ydbvar))
+        ydb_lock_decr(keyOfResolved(ydbvar, true))
 
 proc lockincrx(timeout: int, ydbvars: seq[YdbVar]) =
     # Increment Lock count for variable(s)
     for ydbvar in ydbvars:
-        if needsNormalization(ydbvar):
-            let v = resolveVarPrefix(ydbvar)
-            ydb_lock_incr(timeout, keyOf(v))
-        else:
-            ydb_lock_incr(timeout, keyOf(ydbvar))
+        ydb_lock_incr(timeout, keyOfResolved(ydbvar, true))
 
 
 #================
@@ -1625,7 +1625,8 @@ template walkOrderNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
     cur.key = nextSub
     body
 
-# returns ^global(key,..)
+# `OrderItr` yields the next *subscript* of the walked level (`$ORDER`);
+# `OrderItr.key` yields the full subscripted key instead.
 iterator OrderItrx*(reverse: static bool, ydbvar: YdbVar): string =
   walkOrderNodes(reverse, ydbvar):
     yield cur.key
@@ -1727,9 +1728,7 @@ template walkQ[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
 # ---------------------------------- 
 template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T =
     let v = resolveVar(ydbvar)
-    let name = v.name
-    var subs = v.subscripts
-    var cur = initYdbKey(name, subs)
+    var cur = initYdbKey(v.name, v.subscripts)
     let level = rangeLevel(v)
     if v.hasRange: cur.setSub(level, rangeStart(v, reverse))
     let stopAt = rangeStopAt(v, reverse)
@@ -1767,44 +1766,20 @@ template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T
         else: EMPTY_STRING
     elif qt == qtCount:
         while step() == YDB_OK:
-          inc result
-          if subs.len > 0: subs[^1] = nextSub
-          else: subs.add(nextSub)
+            inc result
         result
     elif qt == qtKeys:
-        let rc = step()
-        if rc != YDB_OK: return @[]
-        if subs.len > 0:
-            subs[^1] = nextSub
-        else:
-            subs.add(nextSub)
-        subs
+        if step() == YDB_OK: cur.toSeq()
+        else: EMPTY_KEYS
     elif qt == qtKey:
-        let rc = step()
-        if rc == YDB_OK:
-            if subs.len > 0:
-              subs[^1] = nextSub
-            else:
-              subs.add(nextSub)
-            keysToString(cur)
-        else:
-            EMPTY_STRING
+        if step() == YDB_OK: keysToString(cur)
+        else: EMPTY_STRING
     elif qt == qtValue:
-        let rc = step()
-        if rc != YDB_OK: return EMPTY_STRING
-        if subs.len > 0:
-            subs[^1] = nextSub
-        else:
-            subs.add(nextSub)
-        ydb_get(cur)
+        if step() == YDB_OK: ydb_get(cur)
+        else: EMPTY_STRING
     elif qt == qtKv:
-        let rc = step()
-        if rc != YDB_OK: return (EMPTY_STRING, EMPTY_STRING)
-        if subs.len > 0:
-            subs[^1] = nextSub
-        else:
-            subs.add(nextSub)
-        (nextSub, ydb_get(cur))
+        if step() == YDB_OK: (nextSub, ydb_get(cur))
+        else: (EMPTY_STRING, EMPTY_STRING)
     else:
         default(T)
 
@@ -2032,44 +2007,36 @@ macro OrderItr*(body: untyped): untyped =
 #================
 # CallM:
 #================
-proc setupCTX(node: JsonNode, level: var int, subs: var seq[string]) =
+proc setupCTX(node: JsonNode, subs: var seq[string]) =
+  ## Write the JSON document below `^CTX(subs...)` for the M call-in routine.
+  ## `subs` is the path of the current node and is restored after every step.
   case node.kind
   of JObject:
     for key, value in node.pairs:
-      inc level
-      if subs.len < level: subs.add(key)
-      setupCTX(value, level, subs)
-      dec level
-      subs.delete(level)
+      subs.add(key)
+      setupCTX(value, subs)
+      subs.setLen(subs.len - 1)
   of JArray:
     for item in node.elems:
-      setupCTX(item, level, subs)
+      setupCTX(item, subs)
   else:
-    # (String, Int, etc.) einfach ausgeben
-    var value: string
-    if node.kind == JString:
-        value = node.getStr()
-    elif node.kind == JInt:
-        value = $node.getInt()
-    elif node.kind == JFloat:
-        value = $node.getFloat()
-    elif node.kind == JBool:
-        value = $node.getBool()
-    else:
-        echo "Unknown datatype ", node.kind
-        return
+    let value =
+      case node.kind
+      of JString: node.getStr()
+      of JInt: $node.getInt()
+      of JFloat: $node.getFloat()
+      of JBool: $node.getBool()
+      else: raise newException(YdbError, "CallM: unsupported JSON value " & $node.kind)
     ydb_set(keyOf("CTX", subs), value)
 
 proc callmx*(args: varargs[string]): string =
     var ctxKey = initYdbKey("CTX")
     ydb_delete(ctxKey, YDB_DEL_NODE)
 
-    if args.len == 2 and args[1][0] == '{' and args[1][^1] == '}': # Try to parse Json
+    if args.len == 2 and args[1].len > 1 and args[1][0] == '{' and args[1][^1] == '}': # Try to parse Json
         # JSON passed
-        let data = parseJson(args[1])
-        var indent : seq[string]
-        var level = 0
-        setupCTX(data, level, indent)
+        var subs: seq[string]
+        setupCTX(parseJson(args[1]), subs)
         # call the callin interface, The RESULT local variable can be readout with Get LOCAL(,,)
     elif args.len == 2:
         # Single argument
@@ -2206,22 +2173,22 @@ template Transaction*(param: untyped, body: untyped): int =
 # --------------------------------
 
 template withlock*(body: untyped): untyped =
-    ## Create a database Lock named ^LOCKS(int.high) while executing the body
+    ## Create a database Lock named ^LOCKS(int.high) while executing the body;
+    ## the lock is released even when the body raises.
     Lock: {+^LOCKS(int.high)}
     try:
         body
-    except:
-        echo "Exception while locking body: ", getCurrentExceptionMsg()
-    Lock: {-^LOCKS(int.high)}
+    finally:
+        Lock: {-^LOCKS(int.high)}
 
 template withlock*(lockid: untyped, body: untyped): untyped =
-    ## Create a database Lock named ^LOCKS(lockid) while executing the body
+    ## Create a database Lock named ^LOCKS(lockid) while executing the body;
+    ## the lock is released even when the body raises.
     Lock: {+^LOCKS(lockid)}
     try:
         body
-    except:
-        echo "Exception while locking body: ", getCurrentExceptionMsg()
-    Lock: {-^LOCKS(lockid)}
+    finally:
+        Lock: {-^LOCKS(lockid)}
 
 
 template defineConvertTo(T: typedesc, procName, parseFunc: untyped) =
