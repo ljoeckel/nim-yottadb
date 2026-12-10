@@ -50,25 +50,25 @@ const benchmarks = @[
 task test, "Run nimyottadb unittests":
   for name in names:
     echo fmt"Test {name}"
-    exec fmt"nim ic -r --stackTrace:on --lineTrace:on --threads:off --hints:off --verbosity:0 src/tests/{name}.nim"
+    exec fmt"nim c -r --stackTrace:on --lineTrace:on --threads:off --hints:off --verbosity:0 src/tests/{name}.nim"
     echo fmt"Test {name} --threads:on"
-    exec fmt"nim ic -r --stackTrace:on --lineTrace:on --threads:on  --hints:off --verbosity:0 src/tests/{name}.nim"
+    exec fmt"nim c -r --stackTrace:on --lineTrace:on --threads:on  --hints:off --verbosity:0 src/tests/{name}.nim"
     exec fmt"rm -f src/tests/{name}"
 
 
 task examples, "Run example apps":
     for name in examples:
         echo fmt"Run {name} example"
-        exec fmt"nim ic -r -d:release --hints:off --verbosity:0 {name}"
+        exec fmt"nim c -r -d:release --hints:off --verbosity:0 {name}"
         exec fmt"rm -f {name}"
 
     for name in examples_threaded:
         echo fmt"Run {name} multi-threaded example"
-        exec fmt"nim ic -r -d:release --hints:off --verbosity:0 --threads:on {name}"
+        exec fmt"nim c -r -d:release --hints:off --verbosity:0 --threads:on {name}"
         exec fmt"rm -f {name}"
 
 task bench, "Run DSL benchmarks":
     for name in benchmarks:
         echo fmt"Run {name} benchmark"
-        exec fmt"nim ic -r -d:release --hints:off --verbosity:0 {name}"
+        exec fmt"nim c -r -d:release --hints:off --verbosity:0 {name}"
         exec fmt"rm -f {name}"

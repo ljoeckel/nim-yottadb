@@ -203,18 +203,63 @@ func resolvedName(v: YdbVar): string {.inline.} =
 # the fetched value and is kept outside the fetch: `len(Get ^gbl(1))`,
 # `(Get ^gbl(1))[0..10]`, `substr(Get ^gbl(1), 0, 2)`.
 
+# ----------------------------------------
+# Postfix vocabulary
+# ----------------------------------------
+# Every `.postfix` the DSL understands. `getApiName` turns these names into the
+# runtime proc name (`get` + `x` + `SEQINT` + `GZIP` -> `getxSEQINTGZIP`), and
+# `isPostfixName` uses the same table to tell a DSL postfix from an ordinary
+# operation on the fetched value. Adding a postfix means: add a row here and
+# write the runtime proc it names (`getx...` / `Queryx...` / `Orderx...`).
+
+type
+  PostfixKind = enum
+    pkNone,      ## not a DSL postfix
+    pkValue,     ## names a proc of its own: `getxSEQINT`, `QueryxKEYS`, ...
+    pkReverse,   ## `.reverse`: flag of a traversal, no proc of its own
+    pkCompress   ## `.gzip`/`.zlib`/`.lz4`/`.zstd`: decompress the fetched value
+
+  Postfix = object
+    name: string        ## upper case token, e.g. "SEQINT"
+    kind: PostfixKind
+
+  QueryType = enum
+    qtNext,      ## the item itself: key of the node / next subscript
+    qtCount,     ## number of items
+    qtKey,       ## the full key of the node
+    qtKeys,      ## subscripts of the node
+    qtKv,        ## (item, value)
+    qtValue      ## node value
+
 const
-    POSTFIX_NAMES = [KEY, KEYS, KV, SV, COUNT, VAL,
-                     SEQSTRING, SEQINT, SEQFLOAT, SEQBOOL,
-                     REVERSE, GZIP, ZLIB, LZ4, ZSTD]
+  POSTFIXES = [
+    Postfix(name: KEY, kind: pkValue),
+    Postfix(name: KEYS, kind: pkValue),
+    Postfix(name: KV, kind: pkValue),
+    Postfix(name: SV, kind: pkValue),
+    Postfix(name: COUNT, kind: pkValue),
+    Postfix(name: VAL, kind: pkValue),
+    Postfix(name: SEQSTRING, kind: pkValue),
+    Postfix(name: SEQINT, kind: pkValue),
+    Postfix(name: SEQFLOAT, kind: pkValue),
+    Postfix(name: SEQBOOL, kind: pkValue),
+    Postfix(name: REVERSE, kind: pkReverse),
+    Postfix(name: GZIP, kind: pkCompress),
+    Postfix(name: ZLIB, kind: pkCompress),
+    Postfix(name: LZ4, kind: pkCompress),
+    Postfix(name: ZSTD, kind: pkCompress),
+  ]
+
+func postfixKind(upperName: string): PostfixKind =
+  ## Kind of the postfix `upperName`; `upperName` must be upper case already.
+  for postfix in POSTFIXES:
+    if postfix.name == upperName: return postfix.kind
+  pkNone
 
 func isPostfixName(node: NimNode): bool =
     ## `.int` / `.seqInt` / `.gzip` / ...: an ident naming a known DSL postfix.
     if node.kind notin {nnkIdent, nnkSym}: return false
-    let name = node.strVal.toUpperAscii()
-    for postfix in POSTFIX_NAMES:
-        if postfix == name: return true
-    false
+    postfixKind(node.strVal.toUpperAscii()) != pkNone
 
 func isYdbPrefixNode(node: NimNode): bool {.inline.} =
     ## `^` (global) or `@` (indirection)
@@ -620,23 +665,22 @@ proc parseStmts(body: NimNode): VarBuilder =
 
 proc getApiName(basename: string; spec: var VarSpec): (string, bool) =
   ## Compose the runtime proc name from the DSL postfix chain that `parseVar`
-  ## collected, e.g. `Get ^Seq(1).seqInt.gzip` -> `getxSEQINTGZIP`.
-  ## The compression postfix is collected separately and appended last, so it is
-  ## position-independent (`.seqInt.gzip` == `.gzip.seqInt`).
+  ## collected, e.g. `Get ^Seq(1).seqInt.gzip` -> `getxSEQINTGZIP`. The postfix
+  ## names come from the `POSTFIXES` table; the compression postfix is appended
+  ## last, so it is position-independent (`.seqInt.gzip` == `.gzip.seqInt`).
   var apiName = basename & "x"
   var secondArg: string
   var reverse: bool
   for i in countdown(spec.postfixes.high, 0):
     let arg = spec.postfixes[i].toUpperAscii()
-    case arg
-    of KEY, KEYS, KV, SV, COUNT, VAL,
-       SEQSTRING, SEQINT, SEQFLOAT, SEQBOOL:
+    case postfixKind(arg)
+    of pkValue:
       apiName.add(arg)
-    of REVERSE:
+    of pkReverse:
       reverse = true
-    of GZIP, ZLIB, LZ4, ZSTD:
+    of pkCompress:
       secondArg = arg
-    else:
+    of pkNone:
       error("unsupported postfix '" & arg & "'")
   spec.postfixes.setLen(0)
   if secondArg.len > 0:
@@ -1539,42 +1583,52 @@ proc stepSub(w: var Walker; reverse: static bool): int =
 
 
 # --------------------
-# Query Iterators
+# Iterators (`QueryItr`, `OrderItr`)
 # --------------------
-template walkNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
-  ## Iterate the nodes of `ydbvar`; `w.cur` is the key of the current node.
+template current(w: var Walker; mode: static WalkMode): string =
+  ## What one step yields by default: the full key of the node for a node walk
+  ## (`Query`), the next subscript of the level for a subscript walk (`Order`).
+  when mode == wmNode: keysToString(w.cur) else: w.nextSub
+
+template walkItr(mode: static WalkMode; reverse: static bool; ydbvar: YdbVar;
+                 body: untyped) =
+  ## Iterate `ydbvar`: node walk (`QueryItr`) or subscript walk (`OrderItr`).
+  ## `w.cur` is the key of the current position, `w.nextSub` the subscript the
+  ## last step found.
   var w {.inject.}: Walker
-  initWalker(w, ydbvar, wmNode, reverse)
-  var rc = stepNode(w, reverse)
+  initWalker(w, ydbvar, mode, reverse)
+  template step(): int =
+    when mode == wmNode: stepNode(w, reverse) else: stepSub(w, reverse)
+  var rc = step()
   while rc == YDB_OK:
     body
-    rc = stepNode(w, reverse)
+    rc = step()
 
 # returns ^global(key,..)
 iterator QueryItrx*(reverse: static bool, ydbvar: YdbVar): string =
-  walkNodes(reverse, ydbvar):
-    yield keysToString(w.cur)
+  walkItr(wmNode, reverse, ydbvar):
+    yield current(w, wmNode)
 
 # returns @["1"], @["2"], ...
 iterator QueryItrxKEYS*(reverse: static bool, ydbvar: YdbVar): seq[string] =
-  walkNodes(reverse, ydbvar):
+  walkItr(wmNode, reverse, ydbvar):
     yield w.cur.toSeq()
 
 iterator QueryItrxKV*(reverse: static bool, ydbvar: YdbVar): (string, string) =
-  walkNodes(reverse, ydbvar):
-    yield(keysToString(w.cur), ydb_get(w.cur))
+  walkItr(wmNode, reverse, ydbvar):
+    yield(current(w, wmNode), ydb_get(w.cur))
 
 iterator QueryItrxSV*(reverse: static bool, ydbvar: YdbVar): (seq[string], string) =
-  walkNodes(reverse, ydbvar):
+  walkItr(wmNode, reverse, ydbvar):
     yield (w.cur.toSeq(), ydb_get(w.cur))
 
 iterator QueryItrxVAL*(reverse: static bool, ydbvar: YdbVar): string =
-  walkNodes(reverse, ydbvar):
+  walkItr(wmNode, reverse, ydbvar):
     yield ydb_get(w.cur)
 
 iterator QueryItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
   var cnt = 0
-  walkNodes(reverse, ydbvar):
+  walkItr(wmNode, reverse, ydbvar):
     inc cnt
   yield cnt
 
@@ -1582,45 +1636,35 @@ iterator QueryItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
 # --------------------
 # Order Iterators
 # --------------------
-template walkOrderNodes(reverse: static bool, ydbvar: YdbVar, body: untyped) =
-  ## Iterate the subscripts of the walked level; `w.nextSub` is the current
-  ## subscript and `w.cur` the key that addresses it.
-  var w {.inject.}: Walker
-  initWalker(w, ydbvar, wmSubscript, reverse)
-  var rc = stepSub(w, reverse)
-  while rc == YDB_OK:
-    body
-    rc = stepSub(w, reverse)
-
 # `OrderItr` yields the next *subscript* of the walked level (`$ORDER`);
 # `OrderItr.key` yields the full subscripted key instead.
 iterator OrderItrx*(reverse: static bool, ydbvar: YdbVar): string =
-  walkOrderNodes(reverse, ydbvar):
-    yield w.nextSub
+  walkItr(wmSubscript, reverse, ydbvar):
+    yield current(w, wmSubscript)
 
 iterator OrderItrxKEYS*(reverse: static bool, ydbvar: YdbVar): seq[string] =
-  walkOrderNodes(reverse, ydbvar):
+  walkItr(wmSubscript, reverse, ydbvar):
     yield w.cur.toSeq()
 
 iterator OrderItrxVAL*(reverse: static bool, ydbvar: YdbVar): string =
-  walkOrderNodes(reverse, ydbvar):
+  walkItr(wmSubscript, reverse, ydbvar):
     yield ydb_get(w.cur)
 
 iterator OrderItrxKV*(reverse: static bool, ydbvar: YdbVar): (string, string) =
-  walkOrderNodes(reverse, ydbvar):
-    yield (w.nextSub, ydb_get(w.cur))
+  walkItr(wmSubscript, reverse, ydbvar):
+    yield (current(w, wmSubscript), ydb_get(w.cur))
 
 iterator OrderItrxSV*(reverse: static bool, ydbvar: YdbVar): (seq[string], string) =
-  walkOrderNodes(reverse, ydbvar):
+  walkItr(wmSubscript, reverse, ydbvar):
     yield (w.cur.toSeq(), ydb_get(w.cur))
 
 iterator OrderItrxKEY*(reverse: static bool, ydbvar: YdbVar): string =
-  walkOrderNodes(reverse, ydbvar):
+  walkItr(wmSubscript, reverse, ydbvar):
     yield keysToString(w.cur)
 
 iterator OrderItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
   var cnt = 0
-  walkOrderNodes(reverse, ydbvar):
+  walkItr(wmSubscript, reverse, ydbvar):
     inc cnt
   yield cnt
 
@@ -1628,84 +1672,57 @@ iterator OrderItrxCOUNT*(reverse: static bool, ydbvar: YdbVar): int =
 # ----------------------------------
 # Query template and procs
 # ---------------------------------- 
-type QueryType = enum
-    qtNext,
-    qtCount,
-    qtKey,
-    qtKeys,
-    qtKv,
-    qtValue
-
-template walkQ[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T =
-    ## First result (or count) of a node walk - the `Query` procs.
-    var w: Walker
-    initWalker(w, ydbvar, wmNode, reverse)
-    when qt == qtnext:
-        if stepNode(w, reverse) == YDB_OK: keysToString(w.cur)
-        else: EMPTY_STRING
-    elif qt == qtCount:
-        while stepNode(w, reverse) == YDB_OK:
-            inc result
-        result
-    elif qt == qtKeys:
-        if stepNode(w, reverse) == YDB_OK: w.cur.toSeq()
-        else: EMPTY_KEYS
-    elif qt == qtKv:
-        if stepNode(w, reverse) == YDB_OK: (keysToString(w.cur), ydb_get(w.cur))
-        else: (EMPTY_STRING, EMPTY_STRING)
-    elif qt == qtValue:
-        if stepNode(w, reverse) == YDB_OK: ydb_get(w.cur)
-        else: EMPTY_STRING
-    else:
-        default(T)
-
-
 # ----------------------------------
-# Order template and procs
-# ---------------------------------- 
-template walkO[T](qt: static QueryType, ydbvar: YdbVar, reverse: static bool): T =
-    ## First result (or count) of a subscript walk - the `Order` procs.
-    var w: Walker
-    initWalker(w, ydbvar, wmSubscript, reverse)
-    when qt == qtnext:
-        if stepSub(w, reverse) == YDB_OK: w.nextSub
-        else: EMPTY_STRING
-    elif qt == qtCount:
-        while stepSub(w, reverse) == YDB_OK:
-            inc result
-        result
-    elif qt == qtKeys:
-        if stepSub(w, reverse) == YDB_OK: w.cur.toSeq()
-        else: EMPTY_KEYS
-    elif qt == qtKey:
-        if stepSub(w, reverse) == YDB_OK: keysToString(w.cur)
-        else: EMPTY_STRING
-    elif qt == qtValue:
-        if stepSub(w, reverse) == YDB_OK: ydb_get(w.cur)
-        else: EMPTY_STRING
-    elif qt == qtKv:
-        if stepSub(w, reverse) == YDB_OK: (w.nextSub, ydb_get(w.cur))
-        else: (EMPTY_STRING, EMPTY_STRING)
-    else:
-        default(T)
+# One-shot traversals (`Queryx*`, `Orderx*`)
+# ----------------------------------
+proc walk[T](qt: static QueryType; mode: static WalkMode; ydbvar: YdbVar;
+             reverse: static bool): T =
+  ## First result (or count) of one traversal - the body behind the `Queryx*`
+  ## and `Orderx*` procs. `qt` selects what is returned, `mode` whether nodes
+  ## (`Query`) or the subscripts of one level (`Order`) are walked.
+  var w: Walker
+  initWalker(w, ydbvar, mode, reverse)
+  template step(): int =
+    when mode == wmNode: stepNode(w, reverse) else: stepSub(w, reverse)
+  when qt == qtNext:
+    if step() == YDB_OK: current(w, mode)
+    else: EMPTY_STRING
+  elif qt == qtCount:
+    while step() == YDB_OK:
+      inc result
+    result
+  elif qt == qtKeys:
+    if step() == YDB_OK: w.cur.toSeq()
+    else: EMPTY_KEYS
+  elif qt == qtKey:
+    if step() == YDB_OK: keysToString(w.cur)
+    else: EMPTY_STRING
+  elif qt == qtValue:
+    if step() == YDB_OK: ydb_get(w.cur)
+    else: EMPTY_STRING
+  elif qt == qtKv:
+    if step() == YDB_OK: (current(w, mode), ydb_get(w.cur))
+    else: (EMPTY_STRING, EMPTY_STRING)
+  else:
+    default(T)
 
 #================
 # Query:
 #================
 proc Queryx*(isReverse: static bool, ydbvar: YdbVar): string =
-  walkQ[string](qtNext, ydbvar, isReverse)
+  walk[string](qtNext, wmNode, ydbvar, isReverse)
 
 proc QueryxKEYS*(isReverse: static bool, ydbvar: YdbVar): seq[string] =
-  walkQ[seq[string]](qtKeys, ydbvar, isReverse)
+  walk[seq[string]](qtKeys, wmNode, ydbvar, isReverse)
 
 proc QueryxKV*(isReverse: static bool, ydbvar: YdbVar): (string, string) =
-  walkQ[(string, string)](qtKv, ydbvar, isReverse)
+  walk[(string, string)](qtKv, wmNode, ydbvar, isReverse)
 
 proc QueryxVAL*(isReverse: static bool, ydbvar: YdbVar): string =
-  walkQ[string](qtValue, ydbvar, isReverse)
+  walk[string](qtValue, wmNode, ydbvar, isReverse)
 
 proc QueryxCOUNT*(isReverse: static bool, ydbvar: YdbVar): int =
-  walkQ[int](qtCount, ydbvar, isReverse)
+  walk[int](qtCount, wmNode, ydbvar, isReverse)
 
 # ----------------------------------------
 # Traversal macros (`Order`, `Query`, ...)
@@ -1885,22 +1902,22 @@ macro QueryItr*(body: untyped): untyped =
 # Order:
 #================
 proc Orderx*(isReverse: static bool, ydbvar: YdbVar): string =
-  walkO[string](qtNext, ydbvar, isReverse)
+  walk[string](qtNext, wmSubscript, ydbvar, isReverse)
 
 proc OrderxKEY*(isReverse: static bool, ydbvar: YdbVar): string =
-  walkO[string](qtKey, ydbvar, isReverse)
+  walk[string](qtKey, wmSubscript, ydbvar, isReverse)
 
 proc OrderxKEYS*(isReverse: static bool, ydbvar: YdbVar): seq[string] =
-  walkO[seq[string]](qtKeys, ydbvar, isReverse)
+  walk[seq[string]](qtKeys, wmSubscript, ydbvar, isReverse)
 
 proc OrderxKV*(isReverse: static bool, ydbvar: YdbVar): (string, string) =
-  walkO[(string, string)](qtKv, ydbvar, isReverse)
+  walk[(string, string)](qtKv, wmSubscript, ydbvar, isReverse)
 
 proc OrderxVAL*(isReverse: static bool, ydbvar: YdbVar): string =
-  walkO[string](qtValue, ydbvar, isReverse)
+  walk[string](qtValue, wmSubscript, ydbvar, isReverse)
 
 proc OrderxCOUNT*(isReverse: static bool, ydbvar: YdbVar): int =
-  walkO[int](qtCount, ydbvar, isReverse)
+  walk[int](qtCount, wmSubscript, ydbvar, isReverse)
 
 macro Order*(body: untyped): untyped =
     traversalCall(body, "Order")
