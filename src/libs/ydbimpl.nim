@@ -1,4 +1,5 @@
 import std/[strutils, strformat]
+import std/macros
 import std/atomics
 import ydbtypes
 import libydb
@@ -24,7 +25,11 @@ var
   INCRBUF {.threadvar.}: ydb_buffer_t
   GLOBAL {.threadvar.}: ydb_buffer_t
   NAMES {.threadvar.}: array[0..YDB_MAX_NAMES-1, ydb_buffer_t] # for delete_excl
-  rc {.threadvar.}: int
+  # Padding entries of the variadic `ydb_lock` call: YottaDB reads only the
+  # first `numlocks` triples, all remaining ones share these empty buffers
+  # (they are never read, written or freed).
+  lockPadName {.threadvar.}: ydb_buffer_t
+  lockPadSubs {.threadvar.}: seq[ydb_buffer_t]
 
 var stopRequested: Atomic[bool]
 
@@ -40,11 +45,18 @@ proc atexit(f: proc() {.noconv.}) {.importc.}
 # Buffer allocation and management
 # -----------------------------------
 template allocCString(s: string): cstring =
-  ## Allocate a new C-string (null-terminated) from a Nim string.
+  ## Allocate a new NUL-terminated C-string from a Nim string.
   let buf = cast[ptr UncheckedArray[char]](alloc(s.len + 1))
   if s.len > 0:
-    copyMem(addr(buf[0]), s[0].addr, s.len)    
+    copyMem(addr(buf[0]), s[0].addr, s.len)
+  buf[s.len] = '\0'
   cast[cstring](buf)
+
+proc newBuffer(size: int): ydb_buffer_t =
+  ## A zero filled buffer with `size` bytes of capacity and no data
+  ## (`len_used = 0`), for use as an output buffer of the YottaDB API.
+  ydb_buffer_t(len_alloc: size.uint32, len_used: 0,
+               buf_addr: cast[cstring](alloc0(max(size, 1))))
 
 proc deallocBuffer(buffer: ydb_buffer_t) =
   ## Free a single ydb_buffer_t if allocated  
@@ -59,15 +71,6 @@ proc deallocBuffer(bufferArr: openArray[ydb_buffer_t]) =
 proc deallocBuffer(bufferSeq: seq[ydb_buffer_t]) =
   for buf in bufferSeq:
     deallocBuffer(buf)
-
-proc deallocBuffer(bufferSeq: seq[seq[ydb_buffer_t]]) =
-  for buf in bufferSeq:
-    deallocBuffer(buf)
-
-func zeroBuffer(size: int): string =
-  ## Returns a string of `size` filled with NUL ('\0')
-  '\0'.repeat(size) 
-
 
 # ------------
 # YdbBuffer 
@@ -88,8 +91,9 @@ proc setYdbBuffer(buffer: var ydb_buffer_t, name: string) =
     deallocBuffer(buffer)
     buffer = stringToYdbBuffer(name)
     
-template setYdbBuffer(buffer: var openArray[ydb_buffer_t], names: seq[string]) =
+template setYdbBuffer(buffer: var openArray[ydb_buffer_t], names: openArray[string]) =
   ## Assign multiple string values to an array of ydb_buffer_t
+  doAssert names.len <= buffer.len, "too many values for the buffer array"
   for idx in 0..<names.len:
     setYdbBuffer(buffer[idx], names[idx])
 
@@ -112,12 +116,12 @@ proc handleCtrlC() {.noconv.} =
 # ----------------------------------
 proc initBuffers() =
     ## Ensure buffers are allocated before first use.
-    ERRMSG = stringToYdbBuffer(zeroBuffer(YDB_MAX_ERRORMSG))
-    DATABUF = stringToYdbBuffer(zeroBuffer(YDB_MAX_BUF_SIZE))
-    INCRBUF = stringToYdbBuffer(zeroBuffer(INCRBUF_SIZE))    
-    GLOBAL = stringToYdbBuffer(zeroBuffer(BUFFER_GLOBAL_SIZE))
+    ERRMSG = newBuffer(YDB_MAX_ERRORMSG)
+    DATABUF = newBuffer(YDB_MAX_BUF_SIZE)
+    INCRBUF = newBuffer(INCRBUF_SIZE)
+    GLOBAL = newBuffer(BUFFER_GLOBAL_SIZE)
     for idx in 0..<YDB_MAX_NAMES:
-        NAMES[idx] = stringToYdbBuffer(zeroBuffer(BUFFER_IDX_SIZE))
+        NAMES[idx] = newBuffer(BUFFER_IDX_SIZE)
 
     # Register cleanup to run automatically at process exit
     atexit(cleanupBuffers)
@@ -131,30 +135,48 @@ template checkBuffers() =
     if not buf_initialized:
         initBuffers()
 
+macro dbCall(fn: untyped; args: varargs[untyped]): untyped =
+  ## Call the single threaded (`_s`) or multi threaded (`_st`) variant of a
+  ## YottaDB API function and return its status code:
+  ##
+  ##   `dbCall(ydb_get, gbl, nsubs, idx, DATABUF.addr)`
+  ##   -> `ydb_get_st(TPTOKEN, ERRMSG.addr, gbl, nsubs, idx, DATABUF.addr)`
+  let suffix = if compileOption("threads"): "_st" else: "_s"
+  result = newCall(ident(fn.strVal & suffix))
+  if compileOption("threads"):
+    result.add ident"TPTOKEN"
+    result.add newTree(nnkAddr, ident"ERRMSG")
+  for arg in args:
+    result.add arg
+
 # ----------------------------------------------------------
 # YottaDB API Wrappers (safe Nim procs around C functions)
 # ----------------------------------------------------------
-proc ydbMessage*(status: int, ): string =
+proc ydbMessage*(status: int): string =
+    ## Error message text for the status code `status` of a failed call.
     if stopRequested.load():
         return fmt"{status} : {getYdbError(status)}"
-    
+
     if status == YDB_OK: return
 
-    ## Return error message text for given status code
     checkBuffers()
-    when compileOption("threads"):
-      rc = ydb_message_t(TPTOKEN, ERRMSG.addr, status.cint, ERRMSG.addr)
-    else:
-        rc = ydb_message(status.cint, ERRMSG.addr)
+    let rc =
+      when compileOption("threads"):
+        ydb_message_t(TPTOKEN, ERRMSG.addr, status.cint, ERRMSG.addr)
+      else:
+        ydb_message(status.cint, ERRMSG.addr)
 
-    if rc == YDB_OK:
-        return fmt"{status}, {strip($ERRMSG.buf_addr)}"
-    else:
+    if rc != YDB_OK:
         return fmt"{status} : {getYdbError(status)}"
+    let n = ERRMSG.len_used.int
+    var msg = newString(n)
+    if n > 0: copyMem(addr msg[0], ERRMSG.buf_addr, n)
+    fmt"{status}, {strip(msg)}"
 
 
-template checkRC() =
-  case rc
+template checkRC(status: int) =
+  ## Raise the Nim exception matching a YottaDB status code.
+  case status
   of YDB_OK, YDB_ERR_NODEEND, YDB_ERR_GVUNDEF:
     discard
   of YDB_TP_RESTART:
@@ -163,49 +185,48 @@ template checkRC() =
     raise newException(TpRestart, YDB_ERR_TIMEOUT_MSG)
   of YDB_TP_ROLLBACK:
     raise newException(TpRollback, YDB_TP_ROLLBACK_MSG)
-  elif rc < YDB_OK:
-    raise newException(YdbError, ydbMessage(rc))
   else:
-    discard
+    if status < YDB_OK:
+      raise newException(YdbError, ydbMessage(status))
 
 
 proc ydb_tp_start(myTxn: ydb_tpfnptr_t, param: string, transid:string): int =
   ## Start a single-threaded transaction
   checkBuffers()
   result = ydb_tp_s(myTxn, cast[pointer](param.cstring), transid.cstring, 0, GLOBAL.addr)
-  checkRC()
+  if result < YDB_OK: checkRC(result)   # RESTART/ROLLBACK are results
 
 proc ydb_tp_start(myTxn: ydb_tpfnptr_t, param: int, transid:string): int =
   ## Start a single-threaded transaction
   checkBuffers()
   result = ydb_tp_s(myTxn, cast[pointer](param.cint), transid.cstring, 0, GLOBAL.addr)
-  checkRC()
+  if result < YDB_OK: checkRC(result)   # RESTART/ROLLBACK are results
 
 proc ydb_tp_start(myTxn: ydb_tpfnptr_t, param: pointer, transid:string): int =
   ## Start a single-threaded transaction, passing `param` unchanged to the
   ## callback (e.g. a pointer to caller-owned data).
   checkBuffers()
   result = ydb_tp_s(myTxn, param, transid.cstring, 0, GLOBAL.addr)
-  checkRC()
+  if result < YDB_OK: checkRC(result)   # RESTART/ROLLBACK are results
 
 proc ydb_tp2_start(myTxn: YDB_tp2fnptr_t, param:string, transid:string): int =
   ## Start a multi-threaded transaction
   checkBuffers()
   result = ydb_tp_st(0.uint64, ERRMSG.addr, cast[ydb_tp2fnptr_t](myTxn), cast[pointer](param.cstring), transid.cstring, 0, GLOBAL.addr)
-  checkRC()
+  if result < YDB_OK: checkRC(result)   # RESTART/ROLLBACK are results
 
 proc ydb_tp2_start(myTxn: YDB_tp2fnptr_t, param:int, transid:string): int =
   ## Start a multi-threaded transaction
   checkBuffers()
   result = ydb_tp_st(0.uint64, ERRMSG.addr, cast[ydb_tp2fnptr_t](myTxn), cast[pointer](param.cint), transid.cstring, 0, GLOBAL.addr)
-  checkRC()
+  if result < YDB_OK: checkRC(result)   # RESTART/ROLLBACK are results
 
 proc ydb_tp2_start(myTxn: YDB_tp2fnptr_t, param:pointer, transid:string): int =
   ## Start a multi-threaded transaction, passing `param` unchanged to the
   ## callback (e.g. a pointer to caller-owned data).
   checkBuffers()
   result = ydb_tp_st(0.uint64, ERRMSG.addr, cast[ydb_tp2fnptr_t](myTxn), param, transid.cstring, 0, GLOBAL.addr)
-  checkRC()
+  if result < YDB_OK: checkRC(result)   # RESTART/ROLLBACK are results
 
 proc ydb_tp_mt*[T: YDB_tp2fnptr_t](myTxnProc: T, param: string = "", transid: string = ""): int =
   ydb_tp2_start(myTxnProc, param, transid)
@@ -227,143 +248,70 @@ proc ydb_tp*(myTxnProc: ydb_tpfnptr_t, param: pointer, transid: string = ""): in
 
 
 proc ydb_delete_excl*(names: seq[string] = @[]) =
-  ## Delete all locals except the specified names  
+  ## Delete all locals except the specified names
+  if names.len > YDB_MAX_NAMES:
+    raise newException(YdbError,
+      fmt"Too many names. Only {YDB_MAX_NAMES} are allowed")
   checkBuffers()
   setYdbBuffer(NAMES, names)
-  
-  when compileOption("threads"):
-    rc = ydb_delete_excl_st(TPTOKEN, ERRMSG.addr, names.len.cint, NAMES[0].addr)
-  else:
-    rc = ydb_delete_excl_s(names.len.cint, NAMES[0].addr)
-
-  checkRC()
+  let rc = dbCall(ydb_delete_excl, names.len.cint, NAMES[0].addr)
+  checkRC(rc)
 
 
 # --- Locks ---
-proc ydb_lock_db_variadic(numOfLocks: int, timeout: culonglong, names: seq[ydb_buffer_t], subs: seq[seq[ydb_buffer_t]]): cint =
-  ## Pass all potential Lock parameters to the variadic c-function
-  ## Setting the numOfLocks controls how many parameters are read by c-function
-  if numOfLocks == 0:  # release all locks
-    when compileOption("threads"):
-      rc = ydb_lock_st(TPTOKEN, ERRMSG.addr, timeout, 0.cint) 
-    else:
-      rc = ydb_lock_s(timeout, 0.cint)
-  else:
-    # Set subslen to 0 if we pass an empty subscript
-    # g.e. Lock: ^gbl will be passed as seq["^gbl", ""]
-    var subslen: array[35, cint]
-    for i in 0..<35:
-      if subs[i].len == 1 and subs[i][0].len_used == 0:  
-        subslen[i] = 0
-      else:
-        subslen[i] = subs[i].len.cint
-
-    when compileOption("threads"):
-      rc = ydb_lock_st(TPTOKEN, ERRMSG.addr, timeout, numOfLocks.cint, 
-        addr names[0], subslen[0], addr subs[0][0],
-        addr names[1], subslen[1], addr subs[1][0],
-        addr names[2], subslen[2], addr subs[2][0],
-        addr names[3], subslen[3], addr subs[3][0],
-        addr names[4], subslen[4], addr subs[4][0],
-        addr names[5], subslen[5], addr subs[5][0],
-        addr names[6], subslen[6], addr subs[6][0],
-        addr names[7], subslen[7], addr subs[7][0],
-        addr names[8], subslen[8], addr subs[8][0],
-        addr names[9], subslen[9], addr subs[9][0],
-        addr names[10], subslen[10], addr subs[10][0],
-        addr names[11], subslen[11], addr subs[11][0],
-        addr names[12], subslen[12], addr subs[12][0],
-        addr names[13], subslen[13], addr subs[13][0],
-        addr names[14], subslen[14], addr subs[14][0],
-        addr names[15], subslen[15], addr subs[15][0],
-        addr names[16], subslen[16], addr subs[16][0],
-        addr names[17], subslen[17], addr subs[17][0],
-        addr names[18], subslen[18], addr subs[18][0],
-        addr names[19], subslen[19], addr subs[19][0],
-        addr names[20], subslen[20], addr subs[20][0],
-        addr names[21], subslen[21], addr subs[21][0],
-        addr names[22], subslen[22], addr subs[22][0],
-        addr names[23], subslen[23], addr subs[23][0],
-        addr names[24], subslen[24], addr subs[24][0],
-        addr names[25], subslen[25], addr subs[25][0],
-        addr names[26], subslen[26], addr subs[26][0],
-        addr names[27], subslen[27], addr subs[27][0],
-        addr names[28], subslen[28], addr subs[28][0],
-        addr names[29], subslen[29], addr subs[29][0],
-        addr names[30], subslen[30], addr subs[30][0],
-        addr names[31], subslen[31], addr subs[31][0],
-        addr names[32], subslen[32], addr subs[32][0],
-        addr names[33], subslen[33], addr subs[33][0],
-        addr names[34], subslen[34], addr subs[34][0]
-        )
-    else:
-      rc = ydb_lock_s(timeout, numOfLocks.cint, 
-        addr names[0], subslen[0], addr subs[0][0],
-        addr names[1], subslen[1], addr subs[1][0],
-        addr names[2], subslen[2], addr subs[2][0],
-        addr names[3], subslen[3], addr subs[3][0],
-        addr names[4], subslen[4], addr subs[4][0],
-        addr names[5], subslen[5], addr subs[5][0],
-        addr names[6], subslen[6], addr subs[6][0],
-        addr names[7], subslen[7], addr subs[7][0],
-        addr names[8], subslen[8], addr subs[8][0],
-        addr names[9], subslen[9], addr subs[9][0],
-        addr names[10], subslen[10], addr subs[10][0],
-        addr names[11], subslen[11], addr subs[11][0],
-        addr names[12], subslen[12], addr subs[12][0],
-        addr names[13], subslen[13], addr subs[13][0],
-        addr names[14], subslen[14], addr subs[14][0],
-        addr names[15], subslen[15], addr subs[15][0],
-        addr names[16], subslen[16], addr subs[16][0],
-        addr names[17], subslen[17], addr subs[17][0],
-        addr names[18], subslen[18], addr subs[18][0],
-        addr names[19], subslen[19], addr subs[19][0],
-        addr names[20], subslen[20], addr subs[20][0],
-        addr names[21], subslen[21], addr subs[21][0],
-        addr names[22], subslen[22], addr subs[22][0],
-        addr names[23], subslen[23], addr subs[23][0],
-        addr names[24], subslen[24], addr subs[24][0],
-        addr names[25], subslen[25], addr subs[25][0],
-        addr names[26], subslen[26], addr subs[26][0],
-        addr names[27], subslen[27], addr subs[27][0],
-        addr names[28], subslen[28], addr subs[28][0],
-        addr names[29], subslen[29], addr subs[29][0],
-        addr names[30], subslen[30], addr subs[30][0],
-        addr names[31], subslen[31], addr subs[31][0],
-        addr names[32], subslen[32], addr subs[32][0],
-        addr names[33], subslen[33], addr subs[33][0],
-        addr names[34], subslen[34], addr subs[34][0]
-        )
-  return rc.cint
-
+macro lockCall(names, subslen, subs, numLocks, timeout: untyped): untyped =
+  ## Emit the variadic `ydb_lock_s`/`ydb_lock_st` call with all `YDB_MAX_NAMES`
+  ## argument triples. YottaDB reads only the first `numLocks` of them; the
+  ## padding entries point at a shared empty buffer.
+  let suffix = if compileOption("threads"): "_st" else: "_s"
+  result = newCall(ident("ydb_lock" & suffix))
+  if compileOption("threads"):
+    result.add ident"TPTOKEN"
+    result.add newTree(nnkAddr, ident"ERRMSG")
+  result.add timeout
+  result.add newTree(nnkDotExpr, numLocks, ident"cint")
+  for i in 0 ..< YDB_MAX_NAMES:
+    result.add newTree(nnkAddr, newTree(nnkBracketExpr, names, newLit i))
+    result.add newTree(nnkBracketExpr, subslen, newLit i)
+    result.add newTree(nnkAddr,
+      newTree(nnkBracketExpr, newTree(nnkBracketExpr, subs, newLit i), newLit 0))
 
 proc ydb_lock*(timeout_nsec: int, keys: seq[Subscripts]) =
   ## Acquire Lock on a node(s) with timeout in nsec
   if keys.len > YDB_MAX_NAMES:
-    raise newException(YdbError, fmt"Too many arguments. Only {YDB_MAX_NAMES} are allowed")    
-
+    raise newException(YdbError,
+      fmt"Too many arguments. Only {YDB_MAX_NAMES} are allowed")
   checkBuffers()
 
-  var locknames: seq[ydb_buffer_t] = newSeq[ydb_buffer_t]()
-  var locksubs: seq[seq[ydb_buffer_t]] = newSeq[newSeq[ydb_buffer_t]()]()
-  defer:
-    deallocBuffer(locknames)
-    deallocBuffer(locksubs)
+  var names: array[YDB_MAX_NAMES, ydb_buffer_t]
+  var subs: array[YDB_MAX_NAMES, seq[ydb_buffer_t]]
+  var subslen: array[YDB_MAX_NAMES, cint]
+  defer:                       # only the real entries are ours to free
+    for i in 0 ..< keys.len:
+      deallocBuffer(names[i])
+      deallocBuffer(subs[i])
 
-  for subskeys in keys:
-    let varname = stringToYdbBuffer(subskeys[0])
-    locknames.add(varname)
-    var subs = newSeq[ydb_buffer_t]()
-    for idx in 1..len(subskeys)-1:
-      subs.add(stringToYdbBuffer(subskeys[idx]))
-    locksubs.add(subs)
-  for i in keys.len ..< 35:
-    locknames.add(stringToYdbBuffer(EMPTY_STRING))
-    var subs = newSeq[ydb_buffer_t]()
-    subs.add(stringToYdbBuffer(EMPTY_STRING))
-    locksubs.add(subs)
+  for i, specs in keys:
+    names[i] = stringToYdbBuffer(specs[0])
+    subs[i] = newSeqOfCap[ydb_buffer_t](specs.len)
+    for j in 1 ..< specs.len:
+      subs[i].add stringToYdbBuffer(specs[j])
+    if subs[i].len == 0:
+      subs[i].add ydb_buffer_t()  # `addr subs[i][0]` must be valid
+    subslen[i] =
+      # `Lock: ^GBL` arrives as one empty subscript: the variable itself
+      if subs[i].len == 1 and subs[i][0].len_used == 0: 0
+      else: subs[i].len.cint
 
-  let rc = ydb_lock_db_variadic(keys.len, cast[culonglong](timeout_nsec), locknames, locksubs)  
+  # YottaDB reads only `keys.len` triples, but every argument of the variadic
+  # call has to be a valid address: all remaining triples share an empty buffer.
+  if lockPadSubs.len == 0: lockPadSubs.add ydb_buffer_t()
+  for i in keys.len ..< YDB_MAX_NAMES:
+    names[i] = lockPadName
+    subs[i] = lockPadSubs
+    subslen[i] = 0
+
+  let rc = lockCall(names, subslen, subs, keys.len, cast[culonglong](timeout_nsec))
   if rc < YDB_OK:
     raise newException(YdbError, fmt"{ydbMessage(rc)}, {keys})")
   elif rc == YDB_LOCK_TIMEOUT:
@@ -374,59 +322,49 @@ proc ydb_lock*(timeout_nsec: int, keys: seq[Subscripts]) =
 # ----------- Call In Interface -------------
 
 proc ydb_ci*(name: string) =
-  ## Call into a M routine (CI = call-in) with NO arguments, and NO return argument  
+  ## Call into a M routine (CI = call-in) with NO arguments, and NO return argument
   ## Pass variables via local or global variables back and forth
   checkBuffers()
-
-  let c_call_name = allocCstring(name)
-  defer:
-    dealloc(c_call_name)
-
-  when compileOption("threads"):
-    rc = ydb_ci_t(TPTOKEN, ERRMSG.addr, c_call_name)
-  else:
-    rc = ydb_ci(c_call_name)
-
-  checkRC()
+  let rc =
+    when compileOption("threads"):
+      ydb_ci_t(TPTOKEN, ERRMSG.addr, name.cstring)   # there is no `ydb_ci_s`
+    else:
+      ydb_ci(name.cstring)
+  checkRC(rc)
 
 
 proc str2zwr*(name: string): string =
   ## Convert binary string: "hello\9World" -> "hello"_$C(9)_"World"
   checkBuffers()
-  let bufsize = min( (name.len.float * 2.5).int , YDB_MAX_BUF_SIZE)
-  var ZWRBUF = stringToYdbBuffer(zeroBuffer(bufsize))
-  setYdbBuffer(ZWRBUF, EMPTY_STRING)
   setYdbBuffer(DATABUF, name)
+  var zwrbuf = newBuffer(max((name.len.float * 2.5).int, 16))
+  defer: deallocBuffer(zwrbuf)
 
-  when compileOption("threads"):
-    rc = ydb_str2zwr_st(TPTOKEN, ERRMSG.addr, DATABUF.addr, ZWRBUF.addr)
-  else:
-    rc = ydb_str2zwr_s(DATABUF.addr, ZWRBUF.addr)
+  var rc: int
+  while true:
+    rc = dbCall(ydb_str2zwr, DATABUF.addr, zwrbuf.addr)
+    if rc != YDB_ERR_INVSTRLEN: break
+    # `len_used` is the buffer size YottaDB needs: grow and retry.
+    let need = max(zwrbuf.len_used.int, zwrbuf.len_alloc.int * 2)
+    deallocBuffer(zwrbuf)
+    zwrbuf = newBuffer(need)
+  checkRC(rc)
 
-  if rc == YDB_OK:
-    ZWRBUF.buf_addr[ZWRBUF.len_used] = '\0'
-    result = $ZWRBUF.buf_addr
-    deallocBuffer(ZWRBUF)
-  else:
-    checkRC()
+  let n = zwrbuf.len_used.int
+  result = newString(n)
+  if n > 0: copyMem(addr result[0], zwrbuf.buf_addr, n)
 
 
 proc zwr2str*(name: string): string =
   ## Convert converted binary string: "hello"_$C(9)_"World" -> "hello\9World"
   checkBuffers()
   setYdbBuffer(DATABUF, name)
-  when compileOption("threads"):
-    rc = ydb_zwr2str_st(TPTOKEN, ERRMSG.addr, DATABUF.addr, DATABUF.addr)
-  else:
-    rc = ydb_zwr2str_s(DATABUF.addr, DATABUF.addr)
+  let rc = dbCall(ydb_zwr2str, DATABUF.addr, DATABUF.addr)
+  checkRC(rc)
 
-  if rc == YDB_OK:
-    DATABUF.buf_addr[DATABUF.len_used] = '\0'
-    result = newString(DATABUF.len_used)
-    for idx in 0..<DATABUF.len_used:
-      result[idx] = DATABUF.buf_addr[idx].char
-  else:
-    checkRC()
+  let n = DATABUF.len_used.int
+  result = newString(n)
+  if n > 0: copyMem(addr result[0], DATABUF.buf_addr, n)
 
 
 # ----------------------------------------------------------
@@ -445,10 +383,7 @@ proc fetchValue(k: var YdbKey): cint =
   var gbl = k.nameBuffer()
   let idx = k.subBuffers()
   DATABUF.len_used = 0
-  when compileOption("threads"):
-    result = ydb_get_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
-  else:
-    result = ydb_get_s(gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
+  dbCall(ydb_get, gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
 
 proc setBlockMarker(k: var YdbKey, i: int, blockNo: int) =
   ## Write the block marker `___$nnnnnnnn$___` as subscript `i`.
@@ -469,12 +404,8 @@ proc ydb_data*(k: var YdbKey): int =
   let idx = k.subBuffers()
   var value: cuint = 0
 
-  when compileOption("threads"):
-    rc = ydb_data_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, value.addr)
-  else:
-    rc = ydb_data_s(gbl.addr, k.nsubs.cint, idx[0].addr, value.addr)
-
-  checkRC()
+  let rc = dbCall(ydb_data, gbl.addr, k.nsubs.cint, idx[0].addr, value.addr)
+  checkRC(rc)
   return value.int
 
 proc ydb_delete*(k: var YdbKey, deltype: uint) =
@@ -483,12 +414,8 @@ proc ydb_delete*(k: var YdbKey, deltype: uint) =
   var gbl = k.nameBuffer()
   let idx = k.subBuffers()
 
-  when compileOption("threads"):
-    rc = ydb_delete_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, cast[cint](deltype))
-  else:
-    rc = ydb_delete_s(gbl.addr, k.nsubs.cint, idx[0].addr, deltype.cint)
-
-  checkRC()
+  let rc = dbCall(ydb_delete, gbl.addr, k.nsubs.cint, idx[0].addr, cast[cint](deltype))
+  checkRC(rc)
 
 proc subscriptTraverse(k: var YdbKey, previous: bool, dst: var string): int =
   ## Next/previous subscript at the level of the key's last subscript.
@@ -502,16 +429,11 @@ proc subscriptTraverse(k: var YdbKey, previous: bool, dst: var string): int =
   let idx = k.subBuffers()
   DATABUF.len_used = 0
 
-  when compileOption("threads"):
+  let rc =
     if previous:
-      rc = ydb_subscript_previous_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
+      dbCall(ydb_subscript_previous, gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
     else:
-      rc = ydb_subscript_next_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
-  else:
-    if previous:
-      rc = ydb_subscript_previous_s(gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
-    else:
-      rc = ydb_subscript_next_s(gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
+      dbCall(ydb_subscript_next, gbl.addr, k.nsubs.cint, idx[0].addr, DATABUF.addr)
 
   k.setSubsLen(savedN)
   result = rc
@@ -530,7 +452,7 @@ proc subscriptTraverse(k: var YdbKey, previous: bool, dst: var string): int =
   elif rc == YDB_ERR_NODEEND:
     dst.setLen(0)
   else:
-    checkRC()
+    checkRC(rc)
 
 proc ydb_subscript_next*(k: var YdbKey, dst: var string): int =
   ## Write the next subscript at the current level into `dst` and move `k` to
@@ -578,31 +500,26 @@ proc nodeTraverse(k: var YdbKey, previous: bool): int =
   var gbl = k.nameBuffer()
   let idx = k.subBuffers()
   var retUsed: cint = YDB_MAX_SUBS
+  var rc: int
 
   while true:
     retUsed = YDB_MAX_SUBS
 
-    when compileOption("threads"):
+    rc =
       if previous:
-        rc = ydb_node_previous_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, retUsed.addr, idx[0].addr)
+        dbCall(ydb_node_previous, gbl.addr, k.nsubs.cint, idx[0].addr, retUsed.addr, idx[0].addr)
       else:
-        rc = ydb_node_next_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, retUsed.addr, idx[0].addr)
-    else:
-      if previous:
-        rc = ydb_node_previous_s(gbl.addr, k.nsubs.cint, idx[0].addr, retUsed.addr, idx[0].addr)
-      else:
-        rc = ydb_node_next_s(gbl.addr, k.nsubs.cint, idx[0].addr, retUsed.addr, idx[0].addr)
+        dbCall(ydb_node_next, gbl.addr, k.nsubs.cint, idx[0].addr, retUsed.addr, idx[0].addr)
 
     if rc == YDB_ERR_INVSTRLEN:
       # retUsed is the index of the subscript buffer that was too small and
       # its len_used holds the required size. Grow and retry.
       let i = retUsed.int
-      doAssert i >= 0 and i < YDB_MAX_SUBS
-      let need = idx[i].len_used.int
-      if need > k.subs[i].len:
-        k.reserveSub(i, need)
-        continue
-      break                    # defensive: avoid an endless retry loop
+      if i < 0 or i >= YDB_MAX_SUBS or idx[i].len_used.int <= k.subs[i].len:
+        raise newException(YdbError,
+          "cannot grow the subscript buffer for ydb_node_next/previous")
+      k.reserveSub(i, idx[i].len_used.int)
+      continue
     break
 
   result = rc
@@ -640,16 +557,15 @@ proc getBlob(k: var YdbKey): string =
   let savedN = k.nsubs
   defer: k.setSubsLen(savedN)
 
-  result = newStringOfCap(YDB_MAX_BUF_SIZE)
   k.addSub(EMPTY_STRING)
   k.setBlockMarker(k.nsubs - 1, 0)
   var nextSub = ""
 
   while true:
-    rc = fetchValue(k)
+    let rc = fetchValue(k)
     if rc != YDB_OK:
       if rc == YDB_ERR_GVUNDEF: break
-      checkRC()
+      checkRC(rc)
 
     let n = DATABUF.len_used.int
     if n > 0:
@@ -669,7 +585,7 @@ proc ydb_get*(k: var YdbKey): string =
   ## `YdbError`, because reading such a variable is an error rather than a
   ## missing node.
   checkBuffers()
-  rc = fetchValue(k)
+  let rc = fetchValue(k)
   if rc == YDB_OK:
     if DATABUF.len_used > 0:
       let n = DATABUF.len_used.int
@@ -681,7 +597,7 @@ proc ydb_get*(k: var YdbKey): string =
     # A node without a value may still hold a large value split into blocks.
     result = getBlob(k)
   else:
-    checkRC()
+    checkRC(rc)
 
 proc ydb_set*(k: var YdbKey, value: string) =
   ## Set the value of the key's node.
@@ -695,11 +611,8 @@ proc ydb_set*(k: var YdbKey, value: string) =
       len_alloc: value.len.uint32,
       len_used: value.len.uint32,
       buf_addr: (if value.len == 0: nil else: cast[cstring](unsafeAddr value[0])))
-    when compileOption("threads"):
-      rc = ydb_set_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, vbuf.addr)
-    else:
-      rc = ydb_set_s(gbl.addr, k.nsubs.cint, idx[0].addr, vbuf.addr)
-    checkRC()
+    let rc = dbCall(ydb_set, gbl.addr, k.nsubs.cint, idx[0].addr, vbuf.addr)
+    checkRC(rc)
   else:
     # Remove the old node/tree, then write 1 MiB blocks as child subscripts.
     ydb_delete(k, YDB_DEL_TREE)
@@ -717,11 +630,8 @@ proc ydb_set*(k: var YdbKey, value: string) =
         len_alloc: n.uint32,
         len_used: n.uint32,
         buf_addr: cast[cstring](unsafeAddr value[offset]))
-      when compileOption("threads"):
-        rc = ydb_set_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, vbuf.addr)
-      else:
-        rc = ydb_set_s(gbl.addr, k.nsubs.cint, idx[0].addr, vbuf.addr)
-      checkRC()
+      let rc = dbCall(ydb_set, gbl.addr, k.nsubs.cint, idx[0].addr, vbuf.addr)
+      checkRC(rc)
       inc offset, n
       inc blockNo
 
@@ -739,12 +649,8 @@ proc ydb_increment*(k: var YdbKey, value: int = 1): int =
     buf_addr: cast[cstring](addr ibuf[start]))
 
   INCRBUF.len_used = 0
-  when compileOption("threads"):
-    rc = ydb_incr_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr, incbuf.addr, INCRBUF.addr)
-  else:
-    rc = ydb_incr_s(gbl.addr, k.nsubs.cint, idx[0].addr, incbuf.addr, INCRBUF.addr)
-
-  checkRC()
+  let rc = dbCall(ydb_incr, gbl.addr, k.nsubs.cint, idx[0].addr, incbuf.addr, INCRBUF.addr)
+  checkRC(rc)
 
   try:
     result = parseFastInt(cast[ptr UncheckedArray[char]](INCRBUF.buf_addr), INCRBUF.len_used.int)
@@ -757,15 +663,11 @@ proc ydb_lock_incr*(timeout_nsec: int, k: var YdbKey) =
   var gbl = k.nameBuffer()
   let idx = k.subBuffers()
 
-  when compileOption("threads"):
-    rc = ydb_lock_incr_st(TPTOKEN, ERRMSG.addr, timeout_nsec.culonglong, gbl.addr, k.nsubs.cint, idx[0].addr)
-  else:
-    rc = ydb_lock_incr_s(timeout_nsec.culonglong, gbl.addr, k.nsubs.cint, idx[0].addr)
-
+  let rc = dbCall(ydb_lock_incr, timeout_nsec.culonglong, gbl.addr, k.nsubs.cint, idx[0].addr)
   if rc == YDB_LOCK_TIMEOUT:
     raise newException(YdbError, "YDB_LOCK_TIMEOUT while setting: " & $k)
   else:
-    checkRC()
+    checkRC(rc)
 
 proc ydb_lock_decr*(k: var YdbKey) =
   ## Decrement the lock for the key's node.
@@ -773,9 +675,5 @@ proc ydb_lock_decr*(k: var YdbKey) =
   var gbl = k.nameBuffer()
   let idx = k.subBuffers()
 
-  when compileOption("threads"):
-    rc = ydb_lock_decr_st(TPTOKEN, ERRMSG.addr, gbl.addr, k.nsubs.cint, idx[0].addr)
-  else:
-    rc = ydb_lock_decr_s(gbl.addr, k.nsubs.cint, idx[0].addr)
-
-  checkRC()
+  let rc = dbCall(ydb_lock_decr, gbl.addr, k.nsubs.cint, idx[0].addr)
+  checkRC(rc)
