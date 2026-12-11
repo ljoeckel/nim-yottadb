@@ -51,6 +51,31 @@
 - Removed the unused `BROTLI` postfix entries (supported compression postfixes
   remain `.gzip`, `.zlib`, `.lz4`, `.zstd`).
 
+### Object serialization (`ydbser`)
+
+- **A record is now one MUMPS tree.** Embedded objects, tuples and
+  `seq[object]` elements are stored *inline* below their field name
+  (`^Customer(1,"profile","customerType")="1"`) instead of in a global per type
+  (`^Profile(1,"customerType")="1"`). The old layout made two fields of the same
+  type (`home: Address`, `work: Address`) overwrite each other, and a nested
+  object collided with a top level record of the same type and id.
+  `deleteObject` is now a single tree delete.
+  **Data written by older versions has to be re-saved** to migrate it.
+- Fixed: re-saving a shorter `seq`/`set` left the removed elements in the
+  database (`@["a","b","c"]` -> `@["x"]` loaded as `@["x","b","c"]`).
+- Fixed: index entries were not updated when an indexed field changed, index
+  values containing a comma were split, and the index global was derived from
+  `typeof(T)` instead of the saved global name.
+- Fixed: loading a `char` field from an empty/missing node raised
+  `IndexDefect`; the field keeps its default now.
+- `array` and `Table`/`OrderedTable` fields now fail at compile time with a
+  clear message instead of silently writing broken data; `seq[int]`,
+  `seq[bool]`, `seq[enum]` and `set[enum]`/`set[bool]` round-trip correctly
+  (enums are stored as their ordinal).
+- Performance: point operations go through one thread-local view key and each
+  subscript walk allocates one cursor key. Saving a record is ~25% faster,
+  loading it ~2x faster.
+
 ### Database statistics and timing
 
 - `DBStats` is now declared in `ydbtypes` (exported via `yottadb`) together with

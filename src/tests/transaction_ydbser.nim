@@ -6,7 +6,7 @@ type
         name: string
         age: int
 
-proc testTransactionBingoser() =
+proc testTransactionYdbSer() =
     var rc = Transaction:
         let obj4711 = Dummy(name: "lothar", age: 100)
         saveObject[Dummy](4711, obj4711)
@@ -22,4 +22,4 @@ proc testTransactionBingoser() =
     Kill ^Dummy
 
 
-test "transactionBingoser": testTransactionBingoser()
+test "transactionYdbSer": testTransactionYdbSer()

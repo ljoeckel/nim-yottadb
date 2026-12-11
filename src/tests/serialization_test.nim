@@ -35,6 +35,15 @@ type
     relation: Relation
     alive: bool
 
+  Place = object
+    street: string
+    zip: int
+  Person = object
+    id: int
+    home: Place
+    work: Place
+    prev: seq[Place]
+
   Contact = object
     id: string
     name {.INDEX: "id".}: string
@@ -81,6 +90,42 @@ proc testCompositionSerialization() =
   let customer4 = loadObject[Customer](@["4711"])
   assert customer4.name == ""
   assert customer4.id == 4711
+
+
+proc testMultipleNestedTypes() =
+  ## Two fields of the same type - and a nested object next to a top level
+  ## record of that type - must not share storage.
+  Kill: ^Person
+  Kill: ^Place
+  var p = Person(id: 1,
+                 home: Place(street: "Home 1", zip: 1111),
+                 work: Place(street: "Work 9", zip: 9999),
+                 prev: @[Place(street: "Old 1", zip: 1),
+                         Place(street: "Old 2", zip: 2)])
+  saveObject(p.id, p)
+  # a top level record of the nested type with the same id
+  saveObject(1, Place(street: "Top", zip: 42))
+
+  let p2 = loadObject[Person](@["1"])
+  assert p2.home == Place(street: "Home 1", zip: 1111), $p2.home
+  assert p2.work == Place(street: "Work 9", zip: 9999), $p2.work
+  assert p2.prev == p.prev, $p2.prev
+  assert loadObject[Place](@["1"]) == Place(street: "Top", zip: 42)
+
+  # everything is stored inline: one tree per record, no ^Place nodes
+  assert 0 == Data ^Place("1", "home", "street")
+  assert 1 == Data ^Person("1", "home", "street")
+  assert 1 == Data ^Person("1", "work", "street")
+  assert 1 == Data ^Person("1", "prev", 0, "street")
+
+  # shrinking the seq removes the stale element subtree
+  p.prev = @[Place(street: "Only", zip: 7)]
+  saveObject(p.id, p)
+  assert loadObject[Person](@["1"]).prev == p.prev
+  deleteObject[Person](@["1"])
+  assert 0 == Data ^Person("1")
+  # deleting the record leaves the top level record alone
+  assert loadObject[Place](@["1"]).street == "Top"
 
 
 proc testSeqShrink() =
@@ -173,6 +218,7 @@ proc testIndexMaintenance() =
 when isMainModule:
   suite "Object Serialization Tests":
     test "composition serialization": testCompositionSerialization()
+    test "multiple nested types": testMultipleNestedTypes()
     test "seq/set shrink on re-save": testSeqShrink()
     test "char field with a missing node": testCharEmpty()
     test "index maintenance": testIndexMaintenance()

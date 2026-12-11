@@ -5,7 +5,7 @@ import libs/ydbtypes
 import libs/ydbimpl
 import libs/ydbci
 import libs/dsl
-import libs/bingoser
+import libs/ydbser
 import dbstats
 import zippy 
 import lz4
@@ -16,7 +16,7 @@ export ydbtypes
 export ydbimpl
 export ydbci
 export dsl
-export bingoser
+export ydbser
 export dbstats
 
 

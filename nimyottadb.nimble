@@ -19,17 +19,19 @@ import std/strformat
 const names = @[
     "binary", "callin", "callin_types", "data", "delete", "delexcl", "dsl_test", "dsliterators", "increment", "iterator",
     "kill", "locks", "nextnode", "serialization_test", "setget", "setgetlocal", "special_vars", "transaction",
-    "transaction_bingoser", "ydbdsl_test", "yottadb_test", "zwr", "sequences", "indirection", "ydbkey"
+    "transaction_ydbser", "ydbdsl_test", "yottadb_test", "zwr", "sequences", "indirection", "ydbkey"
     ]
 
 const examples = @[
     "src/examples/sayHello",
     "src/examples/clientser",
     "src/examples/hello_customer",
+    "src/examples/hello_customer_serialized",
     "src/examples/tx",
     "src/examples/image_loader",
     "src/examples/vision",
-    #"m/bidwars",
+    "src/examples/geo/geo",
+    "m/bidwars"
     ]
 
 const examples_threaded = @[

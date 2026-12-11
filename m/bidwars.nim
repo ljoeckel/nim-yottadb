@@ -1,5 +1,5 @@
 import yottadb
-import std/[cmdline, strformat, math, times, random, terminal, strutils]
+import std/[cmdline, strformat, math, times, random, terminal, strutils, os]
 import ydbutils
 when compileOption("profiler"):  # --profiler:on
     import std/nimprof
@@ -69,8 +69,11 @@ proc Auction() =
     setCursorPos(0,0)
 
     echo "Launching all ", bidders, " bidder processes"
+    var bidwars = "./bidwars"
+    if not fileExists(bidwars):
+        bidwars = "./m/bidwars"
     for i in 1..bidders:
-        discard job("./bidwars", @["Bidder"])
+        discard job(bidwars, @["Bidder"])
     
     echo "Waiting for bidder registration"
     while (Get @auction("Bidders").int) != bidders: nimSleep(50)

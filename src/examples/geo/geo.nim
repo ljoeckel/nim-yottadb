@@ -1,5 +1,6 @@
 import yottadb
 import std/[parsecsv, streams, strutils]
+import std/[os, posix, math]
 
 type City = object
     lat: float
@@ -25,17 +26,19 @@ func getInt(s: string): int =
 
 proc setupCities() =
     if (Order ^City) != "": return  # setup on demand
+    var worldCities = "worldcities.csv"
+    if not fileExists(worldCities):
+        worldCities = "./src/examples/geo/worldcities.csv"
 
-    let stream = newFileStream("worldcities.csv", fmRead)
-    if stream == nil: quit("Could not open worldcities.csv")
+    let stream = newFileStream(worldCities, fmRead)
+    if stream == nil: quit("Could not open " & worldCities)
 
     var parser: CsvParser
-    open(parser, stream, "worldcities.csv")
+    open(parser, stream, worldCities)
     readHeaderRow(parser) # Optional: loads column names into parser.headers
 
     while readRow(parser):
         let rows = parser.row
-        echo rows
         let city = City(
             city: rows[0],
             city_ascii: rows[1],
@@ -50,7 +53,7 @@ proc setupCities() =
             id: rows[10]
         )    
         let id = @[city.iso3, city.city]
-        saveObject[City](id, city)
+        saveObject(id, city)
 
 
 proc getCity(country: string, city: string): City =
@@ -59,6 +62,7 @@ proc getCity(country: string, city: string): City =
 
 
 if isMainModule:
+    Kill ^City
     setupCities()
 
     for country in OrderItr ^City:

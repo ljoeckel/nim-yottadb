@@ -20,9 +20,7 @@ proc store[S, T](global: string, subs: seq[string], k: string; x: array[S, T]);
 proc store[T](global: string, subs: seq[string], k: string; x: seq[T] | SomeSet[T] | set[T]);
 proc store[K, V](global: string, subs: seq[string], kv: string; o: (Table[K, V]|OrderedTable[K, V]));
 proc store[T](global: string, subs: seq[string], k: string; o: Option[T]);
-proc store[T: tuple](global: string, subs: seq[string], k: string; o: T);
 proc store[T](global: string, subs: seq[string], k: string; o: T);
-proc store[T: object](subs: seq[string]; o: T);
 
 proc load(global: string, subs: seq[string], k: string; x: var bool);
 proc load(global: string, subs: seq[string], k: string; x: var char);
@@ -35,7 +33,6 @@ proc load[T: var SomeSet](global: string, subs: seq[string], k: string; x: var T
 proc load[T](global: string, subs: seq[string], k: string; x: var seq[T] );
 proc load[K, V](global: string, subs: seq[string], kv: string; o: var (Table[K, V]|OrderedTable[K, V]));
 proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]);
-proc load[T: var tuple](global: string, subs: seq[string], k: string; o: var T);
 proc load[T](global: string, subs: seq[string], k: string; o: var T);
 proc load[T: var object](gbl: string, subs: seq[string]; o: var T);
 
@@ -48,9 +45,7 @@ proc delete[S, T](global: string, subs: seq[string], k: string; x: array[S, T]);
 proc delete[T](global: string, subs: seq[string], k: string; x: seq[T] | SomeSet[T] | set[T]);
 proc delete[K, V](global: string, subs: seq[string], kv: string; o: (Table[K, V]|OrderedTable[K, V]));
 proc delete[T](global: string, subs: seq[string], k: string; o: Option[T]);
-proc delete[T: tuple](global: string, subs: seq[string], k: string; o: T);
 proc delete[T](global: string, subs: seq[string], k: string; o: T);
-proc delete[T: object](subs: seq[string]; o: T);
 
 #-----------------------------
 # Node access helpers
@@ -79,9 +74,6 @@ proc keyOf(name: string, subs: openArray[string], last: string): var YdbKey =
 proc setNode(name: string, subs: openArray[string], value: string) =
   ydb_set(keyOf(name, subs), value)
 
-proc getNode(name: string, subs: openArray[string]): string =
-  ydb_get(keyOf(name, subs))
-
 proc deleteNode(name: string, subs: openArray[string], deltype: uint) =
   ydb_delete(keyOf(name, subs), deltype)
 
@@ -109,15 +101,18 @@ type
     idField: string      # field holding the record id, e.g. "id"
     indexGlobal: string  # e.g. "^CustomerNAME"
 
+func tableName(global: string): string =
+  ## The data global without the leading `^`.
+  if global.startsWith("^"): global[1 .. ^1] else: global
+
 proc indexEntries[T](global: string, o: T): seq[IndexEntry] =
   ## The index globals maintained for `T`, derived from the `{.INDEX: "id".}`
   ## pragmas. `fieldPairs` needs a value, but the pragma values are static.
-  let table = if global.startsWith("^"): global[1 .. ^1] else: global
   for name, value in fieldPairs(o):
     when value.hasCustomPragma(INDEX):
       result.add IndexEntry(field: name,
                             idField: value.getCustomPragmaVal(INDEX),
-                            indexGlobal: "^" & table & toUpper(name))
+                            indexGlobal: "^" & tableName(global) & toUpper(name))
 
 proc idValue[T](o: T, idField: string): string =
   ## The record id, i.e. the value of the field named `idField`.
@@ -231,19 +226,24 @@ proc store[T: enum](global: string, subs: seq[string], k: string; x: T) =
   saveInYdb(global, subs, k, $ord(x))
   
 proc store[S, T](global: string, subs: seq[string], k: string; x: array[S, T]) =
-  {.error: "bingoser: array fields are not supported by store/load".}
+  {.error: "ydbser: array fields are not supported by store/load".}
 
 proc store[T](global: string, subs: seq[string], k: string; x: seq[T] | SomeSet[T] | set[T]) =
   ## Store the elements as `global(subs..., k, 0 .. n-1)`.
   ## The previous subtree is dropped first, so a collection that became shorter
   ## leaves no stale elements behind.
   when T is object:
-    # seq[object] is stored as `^T(subs..., idx)` - same layout as before.
+    # Objects are stored inline: `global(subs..., k, idx, field)`.
     var subscpy = subs
-    for idx, elem in x:
-      subscpy.add($idx)
-      store(subscpy, elem)
-      subscpy.setLen(subscpy.len - 1)
+    subscpy.add k
+    deleteNode(global, subscpy, YDB_DEL_TREE)   # no stale elements
+    var idx = 0
+    for elem in x:
+      var elemSubs = subscpy
+      elemSubs.add $idx
+      for fn, fv in fieldPairs(elem):
+        store(global, elemSubs, fn, fv)
+      inc idx
   else:
     var subscpy = subs
     subscpy.add(k)
@@ -261,25 +261,23 @@ proc store[T](global: string, subs: seq[string], k: string; x: seq[T] | SomeSet[
       inc idx
 
 proc store[K, V](global: string, subs: seq[string], kv: string; o: (Table[K, V]|OrderedTable[K, V])) =
-  {.error: "bingoser: Table fields are not supported by store/load".}
+  {.error: "ydbser: Table fields are not supported by store/load".}
 
 proc store[T](global: string, subs: seq[string], k: string; o: Option[T]) =
   if isSome(o):
     store(global, subs, k, get(o))
 
-proc store[T: tuple](global: string, subs: seq[string], k: string; o: T) =
-  for fn, fv in fieldPairs(o):
-    store(global, subs, fn, fv)
-
-# Fallback for field types without a dedicated overload (e.g. nested tuples).
 proc store[T](global: string, subs: seq[string], k: string; o: T) =
-  let gbl = "^" & $T
+  ## Fallback for field types without a dedicated overload: embedded objects and
+  ## tuples are stored *inline* below the field name, so a record is one tree
+  ## (`^Customer(1, profile, customerType)`). Keeping them in a global per type
+  ## (`^Profile(1, customerType)`) would make two fields of the same type - and
+  ## a nested object and a top level record with the same id - overwrite
+  ## each other.
+  var subscpy = subs
+  subscpy.add k
   for fn, fv in fieldPairs(o):
-    store(gbl, subs, fn, fv)
-
-proc store[T: object](subs: seq[string]; o: T) =
-  ## `saveObject` without an explicit global name (used for nested objects).
-  saveObject(subs, o)
+    store(global, subscpy, fn, fv)
 
 proc saveObject*[T: object](subs: seq[string]; o: T, globalName: string = $typeof(T)) =
   let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
@@ -363,7 +361,7 @@ proc load[T](global: string, subs: seq[string], k: string; x: var set[T]) =
       x.incl(parseInt(value).T)
 
 proc load[S, T](global: string, subs: seq[string], k: string; x: var array[S, T]) =
-  {.error: "bingoser: array fields are not supported by store/load".}
+  {.error: "ydbser: array fields are not supported by store/load".}
 
 # HashSet, OrderedSet
 proc load[T: var SomeSet](global: string, subs: seq[string], k: string; x: var T ) =
@@ -383,15 +381,16 @@ proc load[T](global: string, subs: seq[string], k: string; x: var seq[T] ) =
   ## order).
   x.setLen(0)
   when T is object:
-    let gbl = "^" & $T
     var subscripts = @subs
+    subscripts.add k
     subscripts.add("")
-    var key = walkKey(gbl, subscripts)
+    var key = walkKey(global, subscripts)
     var sub: string
     while ydb_subscript_next(key, sub) == YDB_OK:
       subscripts[^1] = sub
       var t: T
-      load(gbl, subscripts, t)
+      for fn, fv in fieldPairs(t):
+        load(global, subscripts, fn, fv)
       x.add t
   elif T is string or T is SomeNumber or T is bool or T is enum:
     var subscripts = @subs
@@ -412,10 +411,10 @@ proc load[T](global: string, subs: seq[string], k: string; x: var seq[T] ) =
       else:
         x.add(if value.len == 0: 0.0.T else: parseFloat(value).T)
   else:
-    {.error: "bingoser: seq of this element type is not supported by store/load".}
+    {.error: "ydbser: seq of this element type is not supported by store/load".}
 
 proc load[K, V](global: string, subs: seq[string], kv: string; o: var (Table[K, V]|OrderedTable[K, V])) =
-  {.error: "bingoser: Table fields are not supported by store/load".}
+  {.error: "ydbser: Table fields are not supported by store/load".}
 
 proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]) =
   let val = loadFromYdb(global, subs, k)
@@ -424,14 +423,13 @@ proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]) =
   else:
     o = none(T)
 
-proc load[T: var tuple](global: string, subs: seq[string], k: string; o: var T) =
-  for fn, fv in fieldPairs(o):
-    load(global, subs, fn, fv)
-
 proc load[T](global: string, subs: seq[string], k: string; o: var T) =
+  ## Fallback for field types without a dedicated overload (embedded objects and
+  ## tuples) - mirrors `store`: the fields live inline below `k`.
+  var subscpy = subs
+  subscpy.add k
   for fn, fv in fieldPairs(o):
-      var gbl = "^" & $T
-      load(gbl, subs, fn, fv)
+    load(global, subscpy, fn, fv)
 
 proc load[T: var object](gbl: string, subs: seq[string]; o: var T) =
   for fn, fv in fieldPairs(o):
@@ -472,60 +470,37 @@ proc delete[T: enum](global: string, subs: seq[string], k: string; x: T) =
   deleteFromYdb(global, subs, k)
 
 proc delete[S, T](global: string, subs: seq[string], k: string; x: array[S, T]) =
-  {.error: "bingoser: array fields are not supported by store/load".}
+  {.error: "ydbser: array fields are not supported by store/load".}
 
 proc delete[T](global: string, subs: seq[string], k: string; x: seq[T] | SomeSet[T] | set[T]) =
-  when T is object:
-    # seq[object] children live in their own global (`^T`) under subs & idx, so
-    # scan the existing children and drop each subtree.
-    let gbl = "^" & $T
-    var subscripts = @subs
-    subscripts.add("")
-    var key = walkKey(gbl, subscripts)
-    var keys: seq[string]
-    var sub: string
-    while ydb_subscript_next(key, sub) == YDB_OK:
-      keys.add sub
-    for sub in keys:
-      var childsubs = @subs
-      childsubs.add(sub)
-      deleteNode(gbl, childsubs, YDB_DEL_TREE)
-  else:
-    # Elements live under subs & k & idx -> drop the whole subtree.
-    var subscpy = subs
-    subscpy.add(k)
-    deleteNode(global, subscpy, YDB_DEL_TREE)
+  # Values and elements (incl. the fields of `seq[object]` elements) all live
+  # below subs & k -> one tree delete.
+  var subscpy = subs
+  subscpy.add k
+  deleteNode(global, subscpy, YDB_DEL_TREE)
 
 proc delete[K, V](global: string, subs: seq[string], kv: string; o: (Table[K, V]|OrderedTable[K, V])) =
-  {.error: "bingoser: Table fields are not supported by store/load".}
+  {.error: "ydbser: Table fields are not supported by store/load".}
 
 proc delete[T](global: string, subs: seq[string], k: string; o: Option[T]) =
   deleteFromYdb(global, subs, k)
 
-proc delete[T: tuple](global: string, subs: seq[string], k: string; o: T) =
-  for fn, fv in fieldPairs(o):
-    delete(global, subs, fn, fv)
-
 proc delete[T](global: string, subs: seq[string], k: string; o: T) =
-  let gbl = "^" & $T
+  ## Fallback for embedded objects and tuples - mirrors `store`.
+  var subscpy = subs
+  subscpy.add k
   for fn, fv in fieldPairs(o):
-    delete(gbl, subs, fn, fv)
-
-proc delete[T: object](subs: seq[string]; o: T) =
-  let gbl = "^" & $typeof(o)
-  dropIndex(gbl, subs, o)      # needs the values that are still in the database
-  for fn, fv in fieldPairs(o):
-    delete(gbl, subs, fn, fv)
+    delete(global, subscpy, fn, fv)
 
 
 proc deleteObject*[T](subs: seq[string]) =
   let gbl = "^" & $T
-  # load the record to update the indexes and to know the child objects
-  var obj:T
+  # A record is one tree, so the tree delete also removes embedded objects and
+  # seq[object] elements. The index entries are keyed by the field values that
+  # are still stored, so read the record first.
+  var obj: T
   load(gbl, subs, obj)
-  # Recursive scan: updates the indexes and removes the fields / child objects
-  delete(subs, obj)
-  # Drop any remaining nodes of the primary global (e.g. nodes not part of the type)
+  dropIndex(gbl, subs, obj)
   deleteNode(gbl, subs, YDB_DEL_TREE)
 
 proc deleteObject*[T](id: int) =

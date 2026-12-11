@@ -577,7 +577,7 @@ rc = Transaction(input):
 ```
 
 This is the pattern used in
-[`transaction_bingoser.nim`](../src/tests/transaction_bingoser.nim). The
+[`transaction_ydbser.nim`](../src/tests/transaction_ydbser.nim). The
 parameter is passed by address as described above; the serialization itself
 uses the current transaction context, so a committed transaction makes the
 saved object available to `loadObject`.
@@ -704,7 +704,7 @@ callback setup and retries more conveniently.
 
 ## 17. Serialization
 
-`yottadb` re-exports the object serialization helpers from `bingoser.nim`.
+`yottadb` re-exports the object serialization helpers from `ydbser.nim`.
 They store Nim objects in YottaDB globals, using object field names as
 subscripts. By default, an object of type `Customer` is stored under
 `^Customer`; the id (or subscript path) identifies one object record.
@@ -760,7 +760,7 @@ data migration.
 Nested object values are stored in globals named for their own object type;
 sequences are stored under indexed subscripts. Scalar fields, nested objects,
 and sequences of strings and objects are exercised by the project examples and
-tests. `bingoser.nim` also has handlers for numeric and boolean values,
+tests. `ydbser.nim` also has handlers for numeric and boolean values,
 characters, enums, options, tuples, arrays and set-like collections. As with
 any generic serializer, test the exact field/container type combinations used
 by your application before relying on them.

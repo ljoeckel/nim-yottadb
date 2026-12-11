@@ -2,7 +2,27 @@
 You can serialize a object tree to the database.
 The code uses parts from the the [`bingo`](https://github.com/planetis-m/bingo) framework but is not dependent on.
 
-Serialization allows to save each object class in a own global variable with the class attributes. Object's which contains other classes are then saved in a separate global with the same id as the main object. 
+Serialization stores an object tree as **one MUMPS tree** below the global of the saved type. The record id is the first subscript, each field becomes a subscript below it. Fields that are objects, tuples or sequences of objects are stored *inline* below the field name - they do **not** get a global of their own:
+
+```
+^Customer(1,id)=1
+^Customer(1,name)="Lothar Joeckel"
+^Customer(1,profile,customerType)=1
+^Customer(1,profile,serviceLevel)=2
+^Customer(1,address,street)="Gartenweg 1"
+^Customer(1,address,zip)=1234
+^Customer(1,address,city)="Luzern"
+^Customer(1,addresses,0,street)="Bachstrasse 14"
+^Customer(1,addresses,1,street)="Gartenweg 5"
+```
+
+Keeping the embedded objects in the parent tree means that
+
+- two fields of the same type (`home: Address` and `work: Address`) do not overwrite each other,
+- a nested `Address` and a top level `^Address(1)` record are independent,
+- saving, loading and deleting a record only touches one global, and `deleteObject` is a single tree delete.
+
+Note for data written by versions before 0.5.2: embedded objects used to live in a global per type (`^Address(1,"city")`, `^Profile(1,...)`, `^Sibling(...)` for `seq[object]`). Such records have to be re-saved to migrate them to the inline layout.
 
 To save the object, simply pass the id and the object to the `saveObject` proc.
 The id can be build using seq:[string].
@@ -177,19 +197,19 @@ echo "responder id:", responder.id, " name:", responder.name
 for sibling in responder.siblings:
   echo "  sibling:", sibling
 ```
-For each object type there will be one Global created.
+For each top level record there is exactly one global - the embedded objects are
+nested inside it.
 ```nim
 List ^Customer
+^Customer(1,"address","city")="Buchs"
+^Customer(1,"address","state")="AG"
 ^Customer(1,"charX")="Y"
 ^Customer(1,"ct")=2
+^Customer(1,"custsets","setC",0)="e"
+^Customer(1,"custsets","setC",1)="t"
+^Customer(1,"custsets","setC",2)="z"
 ^Customer(1,"dob")=211258
 ^Customer(1,"first_name")="Lothar"
-...
-```
-```nim
-List ^Address
-^Address(1,"city")="Buchs"
-^Address(1,"state")="AG"
 ...
 ```
 ```nim
@@ -197,22 +217,9 @@ List ^Responder
 ^Responder(1,"age")=18
 ^Responder(1,"custcode")="x"
 ^Responder(1,"fl64")=345.9393993
-...
-```
-```nim
-List ^CustomerSets
-^CustomerSets(1,"setC",0)="e"
-^CustomerSets(1,"setC",1)="t"
-^CustomerSets(1,"setC",2)="z"
-...
-```
-
-```nim
-List ^Sibling
-^Sibling(1,0,"alive")="true"
-^Sibling(1,0,"birthYear")=1991
-^Sibling(1,0,"relation")=0
-^Sibling(1,0,"setEnum",0)=0
+^Responder(1,"siblings",0,"alive")="true"
+^Responder(1,"siblings",0,"birthYear")=1991
+^Responder(1,"siblings",0,"relation")=0
 ...
 ```
 
