@@ -35,6 +35,15 @@ type
     relation: Relation
     alive: bool
 
+  Contact = object
+    id: string
+    name {.INDEX: "id".}: string
+    emails {.INDEX: "id".}: seq[string]
+    initial: char
+    tags: seq[string]
+    flags: set[char]
+    scores: seq[int]
+
 
 proc createData(kb: int): string =
   # create a binary string
@@ -74,6 +83,96 @@ proc testCompositionSerialization() =
   assert customer4.id == 4711
 
 
+proc testSeqShrink() =
+  ## A shorter seq/set must not leave the old elements behind.
+  Kill: ^Contact
+  Kill: ^ContactNAME
+  Kill: ^ContactEMAILS
+  var c = Contact(id: "1", name: "Bob", emails: @["bob@x", "b@y"],
+                  tags: @["a", "b", "c"], flags: {'a', 'b', 'c'},
+                  scores: @[10, 20, 30])
+  saveObject(@[c.id], c)
+  assert c == loadObject[Contact](@["1"])
+
+  c.tags = @["x"]
+  c.emails = @["only@x"]
+  c.flags = {'z'}
+  c.scores = @[42]
+  saveObject(@[c.id], c)
+
+  let c2 = loadObject[Contact](@["1"])
+  assert c2.tags == @["x"], $c2.tags
+  assert c2.emails == @["only@x"], $c2.emails
+  assert c2.flags == {'z'}, $c2.flags
+  assert c2.scores == @[42], $c2.scores
+  assert c2 == c
+
+  # an empty seq removes its whole subtree
+  c.tags = @[]
+  c.flags = {}
+  saveObject(@[c.id], c)
+  let c3 = loadObject[Contact](@["1"])
+  assert c3.tags.len == 0, $c3.tags
+  assert c3.flags.len == 0, $c3.flags
+
+
+proc testCharEmpty() =
+  ## A char with no node value must stay at its default instead of raising.
+  Kill: ^Contact
+  Kill: ^ContactNAME
+  Kill: ^ContactEMAILS
+  var c = Contact(id: "2", name: "Ann", initial: 'Z')
+  saveObject(@[c.id], c)
+  assert loadObject[Contact](@["2"]).initial == 'Z'
+
+  Killnode: ^Contact("2", "initial")
+  let c2 = loadObject[Contact](@["2"])
+  assert c2.initial == '\0'
+  assert c2.name == "Ann"
+
+
+proc testIndexMaintenance() =
+  ## Index entries follow updates and deletes of the indexed fields.
+  Kill: ^Contact
+  Kill: ^ContactNAME
+  Kill: ^ContactEMAILS
+  var c = Contact(id: "7", name: "Bob")
+  saveObject(@[c.id], c)
+  assert 1 == Data ^ContactNAME("Bob", "7")
+
+  # renaming the object removes the old index entry
+  c.name = "Robert"
+  saveObject(@[c.id], c)
+  assert 0 == Data ^ContactNAME("Bob", "7")
+  assert 1 == Data ^ContactNAME("Robert", "7")
+
+  # commas are valid in an indexed value (no more key/value splitting)
+  c.name = "Robert, Jr."
+  saveObject(@[c.id], c)
+  assert 0 == Data ^ContactNAME("Robert", "7")
+  assert 1 == Data ^ContactNAME("Robert, Jr.", "7")
+
+  # seq fields are indexed per element
+  c.emails = @["r@x", "r@y"]
+  saveObject(@[c.id], c)
+  assert 1 == Data ^ContactEMAILS("r@x", "7")
+  assert 1 == Data ^ContactEMAILS("r@y", "7")
+  c.emails = @["new@x"]
+  saveObject(@[c.id], c)
+  assert 0 == Data ^ContactEMAILS("r@x", "7")
+  assert 0 == Data ^ContactEMAILS("r@y", "7")
+  assert 1 == Data ^ContactEMAILS("new@x", "7")
+
+  # deleting the object clears its index entries
+  deleteObject[Contact](@["7"])
+  assert 0 == Data ^Contact("7")
+  assert 0 == Data ^ContactNAME("Robert, Jr.", "7")
+  assert 0 == Data ^ContactEMAILS("new@x", "7")
+
+
 when isMainModule:
   suite "Object Serialization Tests":
     test "composition serialization": testCompositionSerialization()
+    test "seq/set shrink on re-save": testSeqShrink()
+    test "char field with a missing node": testCharEmpty()
+    test "index maintenance": testIndexMaintenance()
