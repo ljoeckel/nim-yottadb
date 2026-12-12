@@ -67,8 +67,26 @@ Supported predicates:
 | `f.startsWith(v)`      | string prefix                                 | yes   |
 | `f.contains(v)`        | substring / element                           | –     |
 | `f.endsWith(v)`        | string suffix                                 | –     |
+| `f like v`             | SQL `LIKE` pattern: `%` any run, `_` one char | literal prefix |
+| `like(f, v)`           | the same, call syntax                         | literal prefix |
 
 Predicates are combined with `and`; there is no `or`.
+
+`like` is a command call in Nim (`city like "%a%"` is *not* an infix operator), so
+all of these work - the parser puts the `and` in different places, the macro
+repairs it:
+
+```nim
+where(city like "%a%")                              # single condition
+where(city like "%a%" and iso3 == "DEU")            # like first
+where(iso3 == "DEU" and city like "%a%")            # like last
+where(city like "%a%" and iso3 == "DEU" and pop > 1)
+where((city like "%a%") and iso3 == "DEU")          # parenthesised
+where(like(city, "%a%") and iso3 == "DEU")          # call syntax
+select(City).where(city like "%a%").where(iso3 == "DEU")   # chained
+```
+
+`or` is not supported and is reported at compile time.
 
 Getting the result:
 
@@ -92,8 +110,9 @@ sql(Type, """SELECT * FROM Type
 - `SELECT * FROM <Type>` is optional (the type is the macro argument), the
   remaining clauses may be given on their own.
 - `WHERE` takes `field <op> value` conditions joined with `AND`;
-  `<op>` is `=`, `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=` or `LIKE` with
-  `'x%'` (prefix), `'%x%'` (contains) and `'%x'` (suffix).
+  `<op>` is `=`, `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=` or `LIKE`.
+  `LIKE` takes a SQL pattern: `'x%'` (prefix), `'%x%'` (contains), `'%x'`
+  (suffix), `'h_m'` (`_` = exactly one character).
 - Values are single or double quoted strings, numbers or bare words; they are
   converted to the field type (`toFieldValue`), so `WHERE age >= '30'` works as
   well, and a value that does not fit the field type is a compile error.
@@ -136,6 +155,10 @@ let oldest = select(Person).where(age > 40).orderByDesc(age).limit(5).all
 # prefix search on an index, count only
 let n = select(Person).where(name.startsWith("A")).count
 
+# SQL LIKE: a literal prefix uses the index, the rest is matched per record
+for city in select(City, keyDepth = 2).where(city like "%heim%"):
+  echo city.iso3, " ", city.city
+
 # multi subscript records, restricted to one subtree
 for city in select(City, keyDepth = 2, prefix = @["CH"]).orderBy(name):
   echo city.name
@@ -149,7 +172,10 @@ discard select(Person).where(city == "Zug").deleteAll
 - Only top level fields can be used in `where`/`orderBy` (a nested object is
   not addressable as `profile.customerType`).
 - No `or`, no joins, no projections, no aggregation.
-- `endswith`/`%x` has no index support (full scan).
+- `endswith`/`%x` has no index support (full scan), and `like`/`startsWith`
+  only use an index for the literal prefix of the pattern (`"%heim%"` scans,
+  `"Heim%"` walks the index).
+- `like` is case sensitive (`%a%` does not match `"Alice"`).
 - A `where` on a `seq` field compares by element, which matches the index; use
   `contains` for "any element contains this substring".
 - Ordering by an indexed field costs a record load per index entry; ordering

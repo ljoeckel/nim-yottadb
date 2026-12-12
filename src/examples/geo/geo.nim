@@ -96,8 +96,7 @@ if isMainModule:
         echo "  ", city
 
     for c in select(City, keyDepth = 2).where(iso3 == "DEU").where(city > "Z").where(city < "a").orderBy(city).limit(10):
-        #echo c.iso3, " ", c.city
-        echo c
+        echo c.iso3, " ", c.city
 
-    #for c in select(City, keyDepth = 2).where(city like "%heim%"):
-    #    echo c.iso3, " ", c.city        
+    for c in select(City, keyDepth = 2).where(city like "%ade%" and iso3 like "D%"):
+        echo c.iso3, " ", c.city        

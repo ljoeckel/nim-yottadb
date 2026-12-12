@@ -76,6 +76,40 @@ proc testWhereIndex() =
   # a where clause on a non-indexed field plus an index hit still filters
   assert select(Person).where(city == "Bern" and age > 40).all.names.sorted == @["Bob", "Grace"]
 
+proc testLike() =
+  setup()
+  # LIKE with a literal prefix uses the index, everything else is a scan
+  assert select(Person).where(name like "A%").all.names == @["Alice"]
+  assert select(Person).where(name like "Alice").all.names == @["Alice"]
+  assert select(Person).where(name like "Nobody%").count == 0
+  assert select(Person).where(name like "%e").all.names.sorted ==
+         @["Alice", "Dave", "Eve", "Grace"]
+  assert select(Person).where(name like "%o%").all.names.sorted == @["Bob", "Carol"]
+  assert select(Person).where(name like "_ob").all.names == @["Bob"]
+  assert select(Person).where(name like "B%b").all.names == @["Bob"]
+  assert select(Person).where(name like "%a%e").all.names.sorted == @["Dave", "Grace"]
+  # `_` is exactly one character
+  assert select(Person).where(name like "_rank").all.names == @["Frank"]
+  assert select(Person).where(name like "__ank").all.names == @["Frank"]
+  assert select(Person).where(name like "___ank").count == 0
+  # a seq field matches when any element matches
+  assert select(Person).where(tags like "%x%").all.names.sorted ==
+         @["Alice", "Carol", "Frank"]
+  # LIKE is case sensitive ("Alice" has no lowercase "a")
+  assert select(Person).where(city == "Bern" and name like "%a%").all.names == @["Grace"]
+  assert select(Person).where(name like "%A%").all.names == @["Alice"]
+
+  # `like` combined with `and` - all the spellings that Nim's parser allows
+  assert select(Person).where(city == "Bern" and name like "%a%").all.names == @["Grace"]
+  assert select(Person).where(name like "%a%" and city == "Bern").all.names == @["Grace"]
+  assert select(Person).where(name like "%a%" and city == "Bern" and age > 40).all.names == @["Grace"]
+  assert select(Person).where((name like "%a%") and city == "Bern").all.names == @["Grace"]
+  assert select(Person).where(like(name, "%a%") and city == "Bern").all.names == @["Grace"]
+
+  # text form
+  assert sql(Person, "WHERE name LIKE '%o%'").mapIt(it.name).sorted == @["Bob", "Carol"]
+  assert sql(Person, "WHERE name LIKE 'C%' AND age < 30").mapIt(it.name) == @["Carol"]
+
 proc testOrderBy() =
   setup()
   # indexed field: the index walk is already ordered
@@ -174,6 +208,7 @@ when isMainModule:
     test "scan": testScan()
     test "where (scan)": testWhereScan()
     test "where (index)": testWhereIndex()
+    test "like": testLike()
     test "order by": testOrderBy()
     test "first and iterators": testFirstAndItems()
     test "delete all": testDeleteAll()

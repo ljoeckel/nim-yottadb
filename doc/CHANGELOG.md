@@ -61,7 +61,16 @@
   - `all`, `count`, `first`, `deleteAll` and a lazy `items` iterator;
   - index aware: `==`/`startsWith` on an `{.INDEX.}` field are answered from
     the index, `orderBy` on an indexed field walks the index in order (so
-    `limit` stops early), everything else is a filtered scan.
+    `limit` stops early), everything else is a filtered scan;
+  - `like` predicate (and `LIKE` in the text form): SQL patterns with `%`
+    (any run) and `_` (one character), e.g.
+    `where(city like "%heim%")`. A literal prefix (`"Heim%"`) is served by the
+    index, the rest is matched per record. Case sensitive.
+  - `like` combines with `and` in any position
+    (`where(city like "%a%" and iso3 == "DEU" and age > 1)`): because `like` is
+    a command call in Nim, the parser moves the `and` into the pattern, which
+    the macro rewrites back (`normalizeCond`/`splitCond`). `or` is rejected
+    with a clear compile error.
 - Index entries now store the **record key** instead of the id field value:
   `^<Table><FIELD>(value, record subscripts...)`. This is what makes an index
   hit loadable for multi subscript records (`saveObject(@[country, city], o)`),

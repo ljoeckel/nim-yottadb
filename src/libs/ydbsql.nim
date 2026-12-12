@@ -31,8 +31,8 @@ import ydbser
 type
   CompareOp* = enum
     ## The comparison of a `where` predicate.
-    coEq, coNe, coLt, coLe, coGt, coGe, coStartsWith, coContains
-    coEndsWith      ## parsed for `LIKE '%x'`; not supported by an index
+    coEq, coNe, coLt, coLe, coGt, coGe, coStartsWith, coContains, coEndsWith
+    coLike          ## SQL `LIKE` pattern (`%` = any run, `_` = one character)
 
   RowTest*[T] = proc (row: T): bool {.closure.}
 
@@ -131,6 +131,56 @@ func fieldContains*[T](fieldValue: seq[T], value: T): bool =
 func fieldContains*(fieldValue: string, value: string): bool =
   value in fieldValue
 
+func likeMatch*(value, pattern: string): bool =
+  ## SQL style `LIKE`: `%` matches any run of characters (including none), `_`
+  ## matches exactly one. Case sensitive.
+  var v = 0
+  var p = 0
+  var starP = -1        # pattern position of the last `%`
+  var starV = 0         # value position it was matched at
+  while v < value.len:
+    if p < pattern.len and (pattern[p] == '_' or pattern[p] == value[v]):
+      inc v
+      inc p
+    elif p < pattern.len and pattern[p] == '%':
+      starP = p
+      starV = v
+      inc p
+    elif starP >= 0:                # backtrack: let the last `%` eat one more
+      inc starV
+      v = starV
+      p = starP + 1
+    else:
+      return false
+  while p < pattern.len and pattern[p] == '%': inc p
+  p == pattern.len
+
+func likeIndexPrefix*(pattern: string): string =
+  ## The literal prefix of a `LIKE` pattern, i.e. what an index can be walked
+  ## with: `"Zur%"` -> `"Zur"`, `"Zurich"` -> `"Zurich"`, `"%heim%"` -> `""`
+  ## (no index support).
+  for i, c in pattern:
+    if c == '%' or c == '_':
+      return pattern[0 ..< i]
+  pattern
+
+func fieldLike*(fieldValue: string, pattern: string): bool =
+  ## `field LIKE pattern`.
+  likeMatch(fieldValue, pattern)
+
+func fieldLike*(fieldValue: seq[string], pattern: string): bool =
+  ## For a sequence field: true when any element matches `pattern`.
+  for x in fieldValue:
+    if likeMatch(x, pattern): return true
+
+func conditionValue*[T](op: CompareOp, value: T): string =
+  ## The text a condition keeps for index lookups: the canonical index value or
+  ## - for `like` - the literal pattern prefix that can be walked.
+  when T is string:
+    if op == coLike: likeIndexPrefix(value) else: indexValueOf(value)
+  else:
+    indexValueOf(value)
+
 func dataGlobal(globalName: string): string =
   if globalName.startsWith("^"): globalName else: "^" & globalName
 
@@ -170,6 +220,10 @@ proc offset*[T](s: Select[T], n: int): Select[T] =
 proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode] =
   ## `field == value`, `field.startsWith(x)`, `startsWith(field, x)`, ...
   case n.kind
+  of nnkPar:
+    if n.len != 1:
+      error("ydbsql: unsupported condition", n)
+    unpackCond(n[0])
   of nnkInfix:
     let op = case n[0].strVal
       of "==": coEq
@@ -183,6 +237,17 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       error("ydbsql: the left hand side of a condition must be a field name", n[1])
     (n[1].strVal, op, n[2])
   of nnkCall, nnkCommand:
+    # `field like pattern` is parsed as a command call: `Command(field,
+    # Command(like, pattern))`.
+    if n.len == 2 and n[0].kind == nnkIdent and
+       n[1].kind in {nnkCall, nnkCommand} and n[1][0].eqIdent("like"):
+      if n[1].len != 2:
+        error("ydbsql: `like` expects a pattern", n)
+      let pattern = n[1][1]
+      if pattern.kind == nnkInfix and pattern[0].eqIdent("or"):
+        error("ydbsql: `or` is not supported - use `and` or separate queries",
+              pattern)
+      return (n[0].strVal, coLike, pattern)
     var opName, field, value: NimNode
     if n[0].kind == nnkDotExpr:
       (opName, field, value) = (n[0][1], n[0][0], n[1])
@@ -196,6 +261,7 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       of "startsWith": coStartsWith
       of "contains": coContains
       of "endsWith": coEndsWith
+      of "like": coLike
       else: error("ydbsql: unsupported operator '" & opName.strVal & "'", n)
     (field.strVal, op, value)
   else:
@@ -221,6 +287,7 @@ proc opIdent(op: CompareOp): NimNode =
   of coStartsWith: bindSym"coStartsWith"
   of coContains: bindSym"coContains"
   of coEndsWith: bindSym"coEndsWith"
+  of coLike: bindSym"coLike"
 
 proc lambdaOf(returnType: NimNode, params: openArray[NimNode],
               body: NimNode): NimNode =
@@ -255,6 +322,7 @@ proc testExpression(op: CompareOp, row, value: NimNode, field: string):
   of coStartsWith: newCall(bindSym"fieldStartsWith", access, value)
   of coContains: newCall(bindSym"fieldContains", access, value)
   of coEndsWith: newCall(bindSym"fieldEndsWith", access, value)
+  of coLike: newCall(bindSym"fieldLike", access, value)
   of coEq: newCall(bindSym"fieldEquals", access, value)
   of coNe: newCall(bindSym"fieldNotEquals", access, value)
   else:
@@ -266,15 +334,54 @@ proc testExpression(op: CompareOp, row, value: NimNode, field: string):
       else: ">="
     newCall(ident(sym), cmp, newLit(0))
 
+proc isLikeCommand(n: NimNode): bool =
+  ## `field like pattern` parses as `Command(field, Command(like, pattern))`.
+  n.kind in {nnkCall, nnkCommand} and n.len == 2 and n[0].kind == nnkIdent and
+    n[1].kind in {nnkCall, nnkCommand} and n[1].len == 2 and
+    n[1][0].eqIdent("like")
+
+proc rewrapLike(field, e: NimNode): NimNode =
+  ## Turns the `and` chain `e` - which Nim built from `field like p and rest` -
+  ## into `like(field, p) and rest`: the leftmost operand is the pattern.
+  if e.kind == nnkInfix and e[0].eqIdent("and"):
+    newTree(nnkInfix, ident"and", rewrapLike(field, e[1]), e[2])
+  elif e.kind == nnkInfix and e[0].eqIdent("or"):
+    error("ydbsql: `or` is not supported - use `and` or separate queries", e)
+  else:
+    newCall(ident"like", field, e)
+
+proc normalizeCond(n: NimNode): NimNode =
+  ## Nim parses `field like "p" and rest` as `field(like("p" and rest))`, so the
+  ## conjunction ends up *inside* the pattern. Rewrite it to
+  ## `like(field, "p") and rest` so `and` can be split at the top level.
+  ##
+  ## This is why `where(city like "%ade%" and iso3 == "DEU")` works.
+  if isLikeCommand(n) and n[1][1].kind == nnkInfix and
+     n[1][1][0].eqIdent("and"):
+    rewrapLike(n[0], n[1][1])
+  else:
+    n
+
+proc splitCond(n: NimNode, parts: var seq[NimNode]) =
+  ## Flattens `a and b and c` into its parts.
+  ##
+  ## `field like "p"` is a command call, so Nim parses `field like "p" and rest`
+  ## as `field(like("p" and rest))` - `normalizeCond` repairs that, and the
+  ## recursion then finds the `and` of the enclosing expression.
+  let m = normalizeCond(n)
+  if m.kind == nnkInfix and m[0].eqIdent("and"):
+    splitCond(m[1], parts)
+    splitCond(m[2], parts)
+  elif m.kind == nnkInfix and m[0].eqIdent("or"):
+    error("ydbsql: `or` is not supported - use `and` or separate queries", m)
+  else:
+    parts.add m
+
 macro where*(s: typed, cond: untyped): untyped =
   ## Adds predicates to a query, e.g. `where(q, age > 30 and name == "Bob")`.
   let T = rowTypeOf(s)
   var parts: seq[NimNode]
-  var n = cond
-  while n.kind == nnkInfix and n[0].eqIdent("and"):
-    parts.add n[1]
-    n = n[2]
-  parts.add n
+  splitCond(cond, parts)
 
   let resSym = genSym(nskVar, "res")
   var body = newStmtList()
@@ -290,7 +397,7 @@ macro where*(s: typed, cond: untyped): untyped =
         `resSym`.conditions.add Condition[`T`](
           field: `fieldLit`,
           op: `opNode`,
-          value: indexValueOf(`valueSym`),
+          value: conditionValue(`opNode`, `valueSym`),
           test: `test`)
   result = quote do:
     block:
@@ -366,7 +473,8 @@ iterator recordKeys*(globalName: string, prefix: seq[string] = @[],
 
 func hasUsableIndex(c: Condition, indexed: seq[string]): bool =
   ## True when `c` can be answered from an index.
-  c.field in indexed and c.op in {coEq, coStartsWith}
+  c.field in indexed and (c.op in {coEq, coStartsWith} or
+                           (c.op == coLike and c.value.len > 0))
 
 iterator records*[T: object](s: Select[T]): (seq[string], T) =
   ## Every matching record as `(key, object)`, in traversal order.
@@ -597,15 +705,7 @@ proc parseQuery(q: string): ParsedQuery =
       elif peek.kind == tkIdent and peek.text.toUpperAscii == "LIKE":
         inc i
         if atEnd or peek.kind != tkString: fail("a pattern is expected after LIKE")
-        let pattern = next().text
-        let head = pattern.startsWith("%")
-        let tail = pattern.endsWith("%")
-        let body = pattern.strip(chars = {'%'})
-        if head and tail: op = coContains
-        elif tail: op = coStartsWith
-        elif head: op = coEndsWith
-        else: op = coEq
-        result.conds.add ParsedCond(field: field, op: op, value: body)
+        result.conds.add ParsedCond(field: field, op: coLike, value: next().text)
         if not atEnd and peek.kind == tkIdent and peek.text.toUpperAscii == "AND":
           inc i
           continue
@@ -677,13 +777,17 @@ macro sql*(T: typedesc, query: static string): untyped =
     let valueSym = genSym(nskLet, "queryValue")
     let test = testLambda(rowType,
                           testExpression(c.op, ident"row", valueSym, c.field))
+    # a `LIKE` pattern is a string, everything else is converted to the field type
+    let valueExpr =
+      if c.op == coLike: lit
+      else: newCall(bindSym"toFieldValue", defaultField, lit)
     body.add quote do:
       block:
-        let `valueSym` = toFieldValue(`defaultField`, `lit`)
+        let `valueSym` = `valueExpr`
         `qSym`.conditions.add Condition[`rowType`](
           field: `fieldLit`,
           op: `opNode`,
-          value: indexValueOf(`valueSym`),
+          value: conditionValue(`opNode`, `valueSym`),
           test: `test`)
 
   for (field, descending) in parsed.order:
