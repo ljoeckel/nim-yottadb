@@ -18,7 +18,7 @@ requires "https://github.com/ljoeckel/nimlz4.git"
 import std/strformat
 const names = @[
     "binary", "callin", "callin_types", "data", "delete", "delexcl", "dsl_test", "dsliterators", "increment", "iterator",
-    "kill", "locks", "nextnode", "serialization_test", "setget", "setgetlocal", "special_vars", "transaction",
+    "kill", "locks", "nextnode", "serialization_test", "setget", "setgetlocal", "special_vars", "sql_test", "transaction",
     "transaction_ydbser", "ydbdsl_test", "yottadb_test", "zwr", "sequences", "indirection", "ydbkey"
     ]
 

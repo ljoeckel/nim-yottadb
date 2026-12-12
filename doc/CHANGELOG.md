@@ -51,6 +51,27 @@
 - Removed the unused `BROTLI` postfix entries (supported compression postfixes
   remain `.gzip`, `.zlib`, `.lz4`, `.zstd`).
 
+### SQL-like query layer (`ydbsql`)
+
+- Added `src/libs/ydbsql.nim`, a query layer over the serialized objects, and
+  exported it from `yottadb`:
+  - typed builder: `select(Person).where(age > 40).orderBy(name).limit(5)`
+    with compile time checked field names and value types;
+  - text form: `sql(Person, "WHERE city = 'Bern' ORDER BY name LIMIT 3")`;
+  - `all`, `count`, `first`, `deleteAll` and a lazy `items` iterator;
+  - index aware: `==`/`startsWith` on an `{.INDEX.}` field are answered from
+    the index, `orderBy` on an indexed field walks the index in order (so
+    `limit` stops early), everything else is a filtered scan.
+- Index entries now store the **record key** instead of the id field value:
+  `^<Table><FIELD>(value, record subscripts...)`. This is what makes an index
+  hit loadable for multi subscript records (`saveObject(@[country, city], o)`),
+  which the old `(value, id)` form could not express. Records indexed by older
+  versions have to be re-saved (the stale nodes can be removed by killing the
+  index globals).
+- Indexed fields may now be numeric, `char`, `enum` and `bool`; their index
+  value is the canonical text (`indexValueOf`), and the query layer converts
+  query text with the matching `toFieldValue`.
+
 ### Object serialization (`ydbser`)
 
 - **A record is now one MUMPS tree.** Embedded objects, tuples and
@@ -75,6 +96,9 @@
 - Performance: point operations go through one thread-local view key and each
   subscript walk allocates one cursor key. Saving a record is ~25% faster,
   loading it ~2x faster.
+- New public helpers for query layers: `indexGlobal`, `indexValueOf`,
+  `indexRecords`, `indexRecordsPrefix`, `indexAll`, `tryLoadObject` and
+  `deleteObject` with an explicit global name.
 
 ### Database statistics and timing
 

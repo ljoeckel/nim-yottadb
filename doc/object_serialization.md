@@ -22,7 +22,7 @@ Keeping the embedded objects in the parent tree means that
 - a nested `Address` and a top level `^Address(1)` record are independent,
 - saving, loading and deleting a record only touches one global, and `deleteObject` is a single tree delete.
 
-Note for data written by versions before 0.5.2: embedded objects used to live in a global per type (`^Address(1,"city")`, `^Profile(1,...)`, `^Sibling(...)` for `seq[object]`). Such records have to be re-saved to migrate them to the inline layout.
+Note for data written by older versions: embedded objects used to live in a global per type (`^Address(1,"city")`, `^Profile(1,...)`, `^Sibling(...)` for `seq[object]`). Such records have to be re-saved to migrate them to the inline layout.
 
 To save the object, simply pass the id and the object to the `saveObject` proc.
 The id can be build using seq:[string].
@@ -71,7 +71,18 @@ Registration = object of RootObj
         status: string
         time: string
 ```
-For each index a separate global is created. The field value and the primary key are part of the subscript.
+For each index a separate global is created. The field value and the record key
+are part of the subscript:
+
+    ^<Table><FIELD>(value, record subscripts...)
+
+so a record saved as `saveObject(@["CH", "Zug"], city)` is indexed as
+`^CityNAME("Zug","CH","Zug")=""`. Single subscript records keep the short form
+(`^RegistrationEMAIL("lothar@web.de",4)=""`). Index values are compared as
+text; enums (including `bool`) are indexed by their ordinal and numbers by their
+canonical text, so they also sort numerically.
+
+Indexes can be used by the query layer, see [sql.md](sql.md).
 ```
 List ^RegistrationEMAIL
 ^RegistrationEMAIL("lothar.joeckel@gmail.com",1)=""

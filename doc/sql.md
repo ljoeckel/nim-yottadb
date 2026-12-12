@@ -1,0 +1,156 @@
+# SQL-like queries (`ydbsql`)
+
+`ydbsql` is a small query layer on top of the object serialization
+(`ydbser`). It answers `where`/`order by`/`limit` over the records of a Nim
+object type, using the `{.INDEX.}` pragma to avoid table scans where possible.
+
+```nim
+import yottadb
+
+type
+  City = object
+    name {.INDEX: "id".}: string
+    country: string
+    population {.INDEX: "id".}: int
+
+for city in select(City).where(country == "CH").orderBy(name).limit(10):
+  echo city.name
+```
+
+The text form is equivalent and is compiled to the same traversal:
+
+```nim
+for city in sql(City, "WHERE country = 'CH' ORDER BY name LIMIT 10"):
+  echo city.name
+```
+
+## Prerequisites
+
+`ydbsql` works on the layout produced by `saveObject`:
+
+- a record is one tree, the record key has a fixed number of subscripts
+  (`saveObject(id, obj)` -> depth 1, `saveObject(@[country, city], obj)` ->
+  depth 2);
+- `{.INDEX: "idField".}` fields are additionally stored as
+  `^<Table><FIELD>(value, record key...)`, see
+  [object_serialization.md](object_serialization.md#indexing).
+
+Both are maintained automatically by `saveObject`/`deleteObject`, so a query
+layer never has to write index entries itself.
+
+**Upgrading:** index entries written by older versions use
+`(value, idFieldValue)` instead of `(value, record key...)`. Queries ignore such
+entries (the referenced record cannot be found), but the nodes linger - `Kill`
+the `^<Table><FIELD>` globals and re-save the records once.
+
+## The typed builder
+
+```nim
+select(T, keyDepth = 1, prefix = @[])   # start a query over T
+  .where(field == value)                # add a predicate (several times = AND)
+  .orderBy(field) / .orderByDesc(field) # add an order key
+  .limit(n) / .offset(n)                # paging
+```
+
+`select` has two forms - `select(Person)` (the global name defaults to the type
+name) and `select[Person]("^People")` for an explicit global.
+
+Field names and value types are checked by the compiler: `where(age > "x")` and
+`where(nosuchfield == 1)` do not compile.
+
+Supported predicates:
+
+| predicate              | meaning                                       | index |
+| ---------------------- | --------------------------------------------- | ----- |
+| `f == v`, `f != v`     | equality (for a `seq` field: any/all elements) | `==`  |
+| `f < v`, `f <= v`, `f > v`, `f >= v` | comparison of numbers, strings, enums | – |
+| `f.startsWith(v)`      | string prefix                                 | yes   |
+| `f.contains(v)`        | substring / element                           | –     |
+| `f.endsWith(v)`        | string suffix                                 | –     |
+
+Predicates are combined with `and`; there is no `or`.
+
+Getting the result:
+
+```nim
+q.all        # seq[T]
+q.count      # int, no seq is built
+q.first      # Option[T]
+q.deleteAll  # int, deletes every matching record incl. its index entries
+for row in q: ...   # iterator
+```
+
+## The text form
+
+```nim
+sql(Type, """SELECT * FROM Type
+             WHERE age >= 30 AND name LIKE 'A%'
+             ORDER BY name DESC, age
+             LIMIT 10 OFFSET 5""")
+```
+
+- `SELECT * FROM <Type>` is optional (the type is the macro argument), the
+  remaining clauses may be given on their own.
+- `WHERE` takes `field <op> value` conditions joined with `AND`;
+  `<op>` is `=`, `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=` or `LIKE` with
+  `'x%'` (prefix), `'%x%'` (contains) and `'%x'` (suffix).
+- Values are single or double quoted strings, numbers or bare words; they are
+  converted to the field type (`toFieldValue`), so `WHERE age >= '30'` works as
+  well, and a value that does not fit the field type is a compile error.
+- `ORDER BY f [ASC|DESC], ...`, `LIMIT n`, `OFFSET n` as expected.
+
+`sql(...)` returns a `seq[T]`; use the builder if you want `count`, `first`,
+`deleteAll` or a lazy iterator.
+
+## How a query is executed
+
+The traversal is chosen at runtime, in this order:
+
+1. **`orderBy` on an indexed field** – the index is walked in value order, so
+   `LIMIT` stops early and nothing has to be sorted. YottaDB collates canonical
+   numbers numerically, so an indexed numeric field is ordered numerically.
+2. **An indexable predicate** (`==` or `startsWith` on an indexed field) – only
+   the matching index entries are loaded.
+3. **Otherwise** – the global is scanned: all record keys with `keyDepth`
+   subscripts below `prefix` are loaded and filtered.
+
+Every loaded record is checked against *all* predicates, so an index hit is a
+candidate, never a trusted result (that also makes stale index entries
+harmless). A query uses at most one index; the remaining predicates are applied
+to the loaded records.
+
+`all` sorts the result in memory whenever the query has an `orderBy` and the
+traversal was not already ordered by it (multiple order keys always sort in
+memory). `items` yields in traversal order, so use `all` if you rely on
+`orderBy`.
+
+## Examples
+
+```nim
+# index lookup
+let bern = select(Person).where(city == "Bern").all
+
+# scan + filter, sorted in memory, first 5 rows
+let oldest = select(Person).where(age > 40).orderByDesc(age).limit(5).all
+
+# prefix search on an index, count only
+let n = select(Person).where(name.startsWith("A")).count
+
+# multi subscript records, restricted to one subtree
+for city in select(City, keyDepth = 2, prefix = @["CH"]).orderBy(name):
+  echo city.name
+
+# delete everything that matches, index entries included
+discard select(Person).where(city == "Zug").deleteAll
+```
+
+## Limitations
+
+- Only top level fields can be used in `where`/`orderBy` (a nested object is
+  not addressable as `profile.customerType`).
+- No `or`, no joins, no projections, no aggregation.
+- `endswith`/`%x` has no index support (full scan).
+- A `where` on a `seq` field compares by element, which matches the index; use
+  `contains` for "any element contains this substring".
+- Ordering by an indexed field costs a record load per index entry; ordering
+  without an index costs a full scan plus an in-memory sort.

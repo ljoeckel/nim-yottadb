@@ -146,6 +146,7 @@ For the project's architecture details look at https://deepwiki.com/ljoeckel/nim
 - [dsl](doc/dsl.md) for details about the Domain Specific Language
 - Details about the Call-In Interface are found [here](doc/callin_interface.md)
 - [Object-Serialization](doc/object_serialization.md) gives infos how to serialize and deserialize Nim object to YottaDB.
+- [SQL-like queries](doc/sql.md) shows how to query serialized objects with `select(...).where(...)` or `sql(T, "WHERE ...")`.
 - Some details about Transactions are [here](doc/yottadb.md). Need's further work
 - Benchmark results (few) are [here](doc/benchmark.md)
 

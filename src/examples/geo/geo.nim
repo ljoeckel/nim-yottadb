@@ -6,11 +6,11 @@ type City = object
     lat: float
     lng: float
     population: int
-    city: string
+    city {.INDEX: "id".}: string
     city_ascii: string
     country: string
     iso2: string
-    iso3: string
+    iso3 {.INDEX: "id".}: string
     admin_name: string
     capital: string
     id: string
@@ -95,3 +95,9 @@ if isMainModule:
     for city in OrderItr ^City("DEU", "Im" -> "Isz", rx"(heim|Süd|burg)$"):
         echo "  ", city
 
+    for c in select(City, keyDepth = 2).where(iso3 == "DEU").where(city > "Z").where(city < "a").orderBy(city).limit(10):
+        #echo c.iso3, " ", c.city
+        echo c
+
+    #for c in select(City, keyDepth = 2).where(city like "%heim%"):
+    #    echo c.iso3, " ", c.city        

@@ -4,9 +4,10 @@ import ydbtypes
 import libs/libydb
 
 # Public API
-proc deleteObject*[T](subs: seq[string]);
+proc deleteObject*[T](subs: seq[string], globalName: string = $typeof(T));
 proc saveObject*[T: object](subs: seq[string]; o: T, globalName: string = $typeof(T));
 proc loadObject*[T](subs: seq[string], globalName: string = $typeof(T)): T;
+proc tryLoadObject*[T](subs: seq[string], globalName: string = $typeof(T)): Option[T];
 
 
 
@@ -105,6 +106,22 @@ func tableName(global: string): string =
   ## The data global without the leading `^`.
   if global.startsWith("^"): global[1 .. ^1] else: global
 
+func indexValueOf*[T](x: T): string =
+  ## Canonical text of an indexed value - what `addIndex` stores as the first
+  ## index subscript and what a query has to look up. Enums (including `bool`)
+  ## are indexed by their ordinal so that they sort numerically.
+  when T is string: x
+  elif T is enum: $ord(x)
+  else: $x
+
+proc indexGlobal*[T](field: string, globalName: string = $typeof(T)): string =
+  ## The global that indexes `field` of `T`, e.g. `"^CityCITY"`.
+  ##
+  ## The layout of an entry is `^<Table><FIELD>(value, record subs...)` - the
+  ## record key is stored as index subscripts, so any (multi subscript) record
+  ## can be loaded from an index hit.
+  "^" & tableName(globalName) & toUpper(field)
+
 proc indexEntries[T](global: string, o: T): seq[IndexEntry] =
   ## The index globals maintained for `T`, derived from the `{.INDEX: "id".}`
   ## pragmas. `fieldPairs` needs a value, but the pragma values are static.
@@ -113,17 +130,6 @@ proc indexEntries[T](global: string, o: T): seq[IndexEntry] =
       result.add IndexEntry(field: name,
                             idField: value.getCustomPragmaVal(INDEX),
                             indexGlobal: "^" & tableName(global) & toUpper(name))
-
-proc idValue[T](o: T, idField: string): string =
-  ## The record id, i.e. the value of the field named `idField`.
-  for name, value in fieldPairs(o):
-    if name == idField:
-      when value is Option[string]:
-        return (if value.isSome: value.get() else: "")
-      elif value is string:
-        return value
-      elif value is SomeNumber or value is enum:
-        return $value
 
 proc storedValues(global: string, subs: openArray[string],
                   field: string): seq[string] =
@@ -146,23 +152,67 @@ proc dropIndex[T](global: string, subs: openArray[string], o: T) =
   ## Must run before the new field values are written (or deleted), otherwise
   ## the old values cannot be found and their entries would go stale.
   for e in indexEntries(global, o):
-    let id = idValue(o, e.idField)
     for old in storedValues(global, subs, e.field):
-      deleteNode(e.indexGlobal, [old, id], YDB_DEL_NODE)
+      var key = @[old]
+      key.add subs
+      deleteNode(e.indexGlobal, key, YDB_DEL_NODE)
+
+proc addIndexEntry(e: IndexEntry, subs: openArray[string], value: string) =
+  ## `^<Table><FIELD>(value, subs...)` - the record key is part of the entry.
+  if value.len == 0: return
+  var key = @[value]
+  key.add subs
+  setNode(e.indexGlobal, key, "")
 
 proc addIndex[T](global: string, subs: openArray[string], o: T) =
   ## Create the index entries for the values in `o`.
   for e in indexEntries(global, o):
-    let id = idValue(o, e.idField)
     for name, value in fieldPairs(o):
       if name == e.field:
         when value is seq[string]:
-          for v in value:
-            if v.len > 0: setNode(e.indexGlobal, [v, id], "")
+          for v in value: addIndexEntry(e, subs, v)
         elif value is Option[string]:
-          if value.isSome: setNode(e.indexGlobal, [value.get(), id], "")
+          if value.isSome: addIndexEntry(e, subs, value.get())
         elif value is string:
-          if value.len > 0: setNode(e.indexGlobal, [value, id], "")
+          addIndexEntry(e, subs, value)
+        elif value is SomeNumber or value is char or value is enum:
+          addIndexEntry(e, subs, indexValueOf(value))
+
+#-----------------------------
+# Index lookups (for query layers)
+#-----------------------------
+
+iterator indexRecords*[T](field: string, value: string,
+                          globalName: string = $typeof(T)): seq[string] =
+  ## The record keys (`subs`) of all records whose `field` is exactly `value`.
+  var key = initYdbKey(indexGlobal[T](field, globalName))
+  key.addSub value
+  while ydb_node_next(key) == YDB_OK:
+    let subs = key.toSeq()
+    if subs.len < 2 or subs[0] != value: break
+    yield subs[1 .. ^1]
+
+iterator indexRecordsPrefix*[T](field: string, prefix: string,
+                                globalName: string = $typeof(T)): seq[string] =
+  ## The record keys of all records whose `field` starts with `prefix`.
+  var key = initYdbKey(indexGlobal[T](field, globalName))
+  key.addSub prefix
+  while ydb_node_next(key) == YDB_OK:
+    let subs = key.toSeq()
+    if subs.len < 2 or not subs[0].startsWith(prefix): break
+    yield subs[1 .. ^1]
+
+iterator indexAll*[T](field: string, globalName: string = $typeof(T),
+                      descending = false): (string, seq[string]) =
+  ## Every index entry as `(value, record key)` in index (= value) order.
+  ## YottaDB sorts canonical numbers numerically, so numeric fields come out in
+  ## numeric order.
+  var key = initYdbKey(indexGlobal[T](field, globalName))
+  while true:
+    let rc = if descending: ydb_node_previous(key) else: ydb_node_next(key)
+    if rc != YDB_OK: break
+    let subs = key.toSeq()
+    if subs.len >= 2: yield (subs[0], subs[1 .. ^1])
 
 #----------------------------
 # Field management
@@ -449,6 +499,13 @@ proc loadObject*[T](id: int, globalName: string = $typeof(T)): T =
 proc loadObject*[T](id: string, globalName: string = $typeof(T)): T =
   loadObject[T](@[id], globalName)
 
+proc tryLoadObject*[T](subs: seq[string], globalName: string = $typeof(T)): Option[T] =
+  ## `loadObject`, but `none` when the record does not exist (or `subs` is
+  ## empty). Useful for index lookups, which may point at deleted records.
+  let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
+  if subs.len == 0 or subs[0] == "": return none(T)
+  if dataNode(gbl, subs) >= 10: some(loadObject[T](subs, globalName)) else: none(T)
+
 
 #----------------------
 # Delete Object
@@ -493,8 +550,8 @@ proc delete[T](global: string, subs: seq[string], k: string; o: T) =
     delete(global, subscpy, fn, fv)
 
 
-proc deleteObject*[T](subs: seq[string]) =
-  let gbl = "^" & $T
+proc deleteObject*[T](subs: seq[string], globalName: string = $typeof(T)) =
+  let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
   # A record is one tree, so the tree delete also removes embedded objects and
   # seq[object] elements. The index entries are keyed by the field values that
   # are still stored, so read the record first.

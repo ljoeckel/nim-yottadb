@@ -6,6 +6,7 @@ import libs/ydbimpl
 import libs/ydbci
 import libs/dsl
 import libs/ydbser
+import libs/ydbsql
 import dbstats
 import zippy 
 import lz4
@@ -17,6 +18,7 @@ export ydbimpl
 export ydbci
 export dsl
 export ydbser
+export ydbsql
 export dbstats
 
 

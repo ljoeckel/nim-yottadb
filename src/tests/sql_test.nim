@@ -1,0 +1,181 @@
+import std/[unittest, strutils, algorithm, options, sequtils]
+import yottadb
+
+# Tests for the SQL-like query layer (`ydbsql`).
+#   * typed builder:   select(T).where(...).orderBy(...)
+#   * text form:       sql(T, "WHERE ... ORDER BY ... LIMIT n")
+#   * index usage:     the `{.INDEX.}` pragma on `Person`/`City` fields
+
+type
+  Person = object
+    id: int
+    name {.INDEX: "id".}: string
+    city {.INDEX: "id".}: string
+    age: int
+    tags {.INDEX: "id".}: seq[string]
+
+const PEOPLE = [
+  (1, "Alice", "Bern", 30, @["a", "x"]),
+  (2, "Bob", "Bern", 42, @["b"]),
+  (3, "Carol", "Zug", 27, @["c", "x"]),
+  (4, "Dave", "Zug", 55, @["d"]),
+  (5, "Eve", "Basel", 42, @["e"]),
+  (6, "Frank", "Basel", 19, @["f", "x"]),
+  (7, "Grace", "Bern", 61, @["g"]),
+]
+
+proc newPerson(p: (int, string, string, int, seq[string])): Person =
+  Person(id: p[0], name: p[1], city: p[2], age: p[3], tags: p[4])
+
+proc setup() =
+  Kill: ^Person
+  Kill: ^PersonNAME
+  Kill: ^PersonCITY
+  Kill: ^PersonTAGS
+  for p in PEOPLE:
+    let person = newPerson(p)
+    saveObject(person.id, person)
+
+proc names(rows: seq[Person]): seq[string] =
+  rows.mapIt(it.name)
+
+proc testScan() =
+  setup()
+  let rows = select(Person).all
+  assert rows.len == PEOPLE.len
+  assert rows.mapIt(it.id).sorted == @[1, 2, 3, 4, 5, 6, 7]
+
+  assert select(Person).count == PEOPLE.len
+  assert select(Person).limit(2).all.len == 2
+  assert select(Person).offset(5).all.len == 2
+  assert select(Person).offset(5).limit(1).all[0].id == 6
+
+proc testWhereScan() =
+  setup()
+  # `age` and `id` are not indexed (no pragma) -> filtered scan
+  assert select(Person).where(age > 40).all.names.sorted == @["Bob", "Dave", "Eve", "Grace"]
+  assert select(Person).where(age >= 42).count == 4
+  assert select(Person).where(age < 30).all.names.sorted == @["Carol", "Frank"]
+  assert select(Person).where(age != 42).count == 5
+  assert select(Person).where(age > 19 and age < 55).all.names.sorted == @["Alice", "Bob", "Carol", "Eve"]
+  assert select(Person).where(city == "Bern" and age > 40).all.names.sorted == @["Bob", "Grace"]
+
+proc testWhereIndex() =
+  setup()
+  # equality / prefix on an indexed field is answered by the index
+  assert select(Person).where(city == "Zug").all.names.sorted == @["Carol", "Dave"]
+  assert select(Person).where(name == "Bob").all[0].age == 42
+  assert select(Person).where(name.startsWith("A")).all.names == @["Alice"]
+  assert select(Person).where(name == "Nobody").all.len == 0
+
+  # index on a seq field: every element is an entry
+  assert select(Person).where(tags == "x").all.names.sorted == @["Alice", "Carol", "Frank"]
+  # ... and a scan-based check on the same field
+  assert select(Person).where(tags.contains("x")).count == 3
+
+  # a where clause on a non-indexed field plus an index hit still filters
+  assert select(Person).where(city == "Bern" and age > 40).all.names.sorted == @["Bob", "Grace"]
+
+proc testOrderBy() =
+  setup()
+  # indexed field: the index walk is already ordered
+  assert select(Person).orderBy(name).all.names ==
+         @["Alice", "Bob", "Carol", "Dave", "Eve", "Frank", "Grace"]
+  assert select(Person).orderByDesc(name).all.names ==
+         @["Grace", "Frank", "Eve", "Dave", "Carol", "Bob", "Alice"]
+  assert select(Person).orderBy(name).limit(3).all.names == @["Alice", "Bob", "Carol"]
+
+  # numeric index field sorted numerically (9 < 10 < 11)
+  assert select(Person).orderBy(id).all.mapIt(it.id) == @[1, 2, 3, 4, 5, 6, 7]
+
+  # not indexed: in-memory sort
+  assert select(Person).orderBy(age).all.mapIt(it.age).sorted == @[19, 27, 30, 42, 42, 55, 61]
+  assert select(Person).orderBy(age).all[0].name == "Frank"
+  assert select(Person).orderByDesc(age).all[0].name == "Grace"
+  # secondary key
+  let byAgeThenName = select(Person).orderBy(age).orderBy(name).all
+  assert byAgeThenName[0].name == "Frank"
+  assert byAgeThenName[^1].name == "Grace"
+
+  # ordering combined with a filter
+  assert select(Person).where(city == "Bern").orderByDesc(age).all.mapIt(it.age) == @[61, 42, 30]
+
+proc testFirstAndItems() =
+  setup()
+  assert select(Person).where(name == "Carol").first.get.name == "Carol"
+  assert select(Person).where(name == "Nobody").first.isNone
+  assert select(Person).orderByDesc(name).first.get.name == "Grace"
+
+  var seen: seq[string]
+  for person in select(Person).where(city == "Basel").orderBy(name):
+    seen.add person.name
+  assert seen == @["Eve", "Frank"]
+
+proc testDeleteAll() =
+  setup()
+  assert select(Person).where(city == "Zug").deleteAll == 2
+  assert select(Person).count == 5
+  assert select(Person).where(city == "Zug").count == 0
+  # the index entries are gone as well
+  assert 0 == Data ^PersonNAME("Carol", "3")
+  assert 0 == Data ^PersonNAME("Dave", "4")
+  assert 1 == Data ^PersonNAME("Alice", "1")
+
+  assert select(Person).where(age < 30).deleteAll == 1    # Frank
+  assert select(Person).count == 4
+
+proc testTextForm() =
+  setup()
+  assert sql(Person, "SELECT * FROM Person WHERE city = 'Bern'").mapIt(it.name).sorted ==
+         @["Alice", "Bob", "Grace"]
+  assert sql(Person, "WHERE age >= 42 ORDER BY age DESC").mapIt(it.age) == @[61, 55, 42, 42]
+  assert sql(Person, "WHERE name LIKE 'A%'").mapIt(it.name) == @["Alice"]
+  assert sql(Person, "WHERE name LIKE '%x%'").len == 0    # no field contains an "x"
+  assert sql(Person, "WHERE tags LIKE '%x%'").mapIt(it.name).sorted ==
+         @["Alice", "Carol", "Frank"]
+  assert sql(Person, "WHERE age > 19 AND age < 55 ORDER BY name LIMIT 2").mapIt(it.name) ==
+         @["Alice", "Bob"]
+  assert sql(Person, "ORDER BY name DESC LIMIT 2 OFFSET 1").mapIt(it.name) ==
+         @["Frank", "Eve"]
+  assert sql(Person, "WHERE age <> 42").len == 5
+
+proc testMultiSubscriptRecords() =
+  # records saved with two subscripts: scan depth 2, index hit keeps the key
+  type City = object
+    name {.INDEX: "country".}: string
+    country: string
+    population: int
+
+  Kill: ^City
+  Kill: ^CityNAME
+  saveObject(@["CH", "Zug"], City(name: "Zug", country: "CH", population: 30000))
+  saveObject(@["CH", "Bern"], City(name: "Bern", country: "CH", population: 130000))
+  saveObject(@["DE", "Zug"], City(name: "Zug", country: "DE", population: 4000))
+
+  # scan with keyDepth = 2
+  assert select(City, keyDepth = 2).count == 3
+  assert select(City, keyDepth = 2, prefix = @["CH"]).count == 2
+  assert select(City, keyDepth = 2, prefix = @["CH"]).orderBy(name).all.mapIt(it.name) ==
+         @["Bern", "Zug"]
+
+  # index lookup returns both "Zug" records, with their full key
+  let zugs = select(City, keyDepth = 2).where(name == "Zug").all
+  assert zugs.len == 2
+  assert zugs.mapIt(it.country).sorted == @["CH", "DE"]
+
+  # ... and deleteAll removes exactly those records
+  assert select(City, keyDepth = 2).where(name == "Zug").deleteAll == 2
+  assert select(City, keyDepth = 2).count == 1
+  Kill: ^City
+  Kill: ^CityNAME
+
+when isMainModule:
+  suite "SQL query layer":
+    test "scan": testScan()
+    test "where (scan)": testWhereScan()
+    test "where (index)": testWhereIndex()
+    test "order by": testOrderBy()
+    test "first and iterators": testFirstAndItems()
+    test "delete all": testDeleteAll()
+    test "text form": testTextForm()
+    test "multi subscript records": testMultiSubscriptRecords()
