@@ -98,5 +98,14 @@ if isMainModule:
     for c in select(City, keyDepth = 2).where(iso3 == "DEU").where(city > "Z").where(city < "a").orderBy(city).limit(10):
         echo c.iso3, " ", c.city
 
-    for c in select(City, keyDepth = 2).where(city like "%ade%" and iso3 like "D%"):
+    for c in select(City, keyDepth = 2).where(city like "%ade%" and iso3 like "D%").orderBy(city):
         echo c.iso3, " ", c.city        
+
+    for c in select(City, keyDepth = 2).where(iso3 == "DEU"): #.orderByDesc(population):
+        echo c.iso3," ", c.population
+    for c in select(City, keyDepth = 2):
+        echo c.iso3," ", c.city, " ", c.population        
+
+    for c in select(City, keyDepth = 2).where(iso3 == "DEU" or iso3 = "CHE"):
+        echo c.iso3," ", c.population
+

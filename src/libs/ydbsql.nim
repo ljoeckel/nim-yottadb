@@ -43,6 +43,18 @@ type
     value*: string        ## canonical text of the value (used for index lookups)
     test*: RowTest[T]     ## the predicate itself
 
+  WhereGroup*[T] = object
+    ## One `where` clause as OR of ANDs: the group matches when *one*
+    ## alternative matches, and an alternative matches when *all* of its
+    ## conditions match.
+    ##
+    ##   where(iso3 == "DEU" or iso3 == "CHE")
+    ##   -> alternatives = @[@[iso3 == "DEU"], @[iso3 == "CHE"]]
+    ##
+    ##   where(iso3 == "DEU" or age > 60).where(name like "A%")
+    ##   -> two groups (AND across `where` calls)
+    alternatives*: seq[seq[Condition[T]]]
+
   OrderBy*[T] = object
     ## One `orderBy` key.
     field*: string
@@ -54,7 +66,7 @@ type
     globalName*: string       ## data global, e.g. "^Customer"
     keyDepth*: int            ## number of subscripts of a record key
     prefix*: seq[string]      ## restrict a scan to this subtree
-    conditions*: seq[Condition[T]]
+    groups*: seq[WhereGroup[T]]  ## all groups have to match (AND)
     order*: seq[OrderBy[T]]
     limitV*: int
     offsetV*: int
@@ -341,12 +353,11 @@ proc isLikeCommand(n: NimNode): bool =
     n[1][0].eqIdent("like")
 
 proc rewrapLike(field, e: NimNode): NimNode =
-  ## Turns the `and` chain `e` - which Nim built from `field like p and rest` -
-  ## into `like(field, p) and rest`: the leftmost operand is the pattern.
-  if e.kind == nnkInfix and e[0].eqIdent("and"):
-    newTree(nnkInfix, ident"and", rewrapLike(field, e[1]), e[2])
-  elif e.kind == nnkInfix and e[0].eqIdent("or"):
-    error("ydbsql: `or` is not supported - use `and` or separate queries", e)
+  ## Turns the boolean chain `e` - which Nim built from `field like p and/or
+  ## rest` - into `like(field, p) and/or rest`: the leftmost operand is the
+  ## pattern.
+  if e.kind == nnkInfix and (e[0].eqIdent("and") or e[0].eqIdent("or")):
+    newTree(nnkInfix, e[0], rewrapLike(field, e[1]), e[2])
   else:
     newCall(ident"like", field, e)
 
@@ -357,52 +368,122 @@ proc normalizeCond(n: NimNode): NimNode =
   ##
   ## This is why `where(city like "%ade%" and iso3 == "DEU")` works.
   if isLikeCommand(n) and n[1][1].kind == nnkInfix and
-     n[1][1][0].eqIdent("and"):
+     (n[1][1][0].eqIdent("and") or n[1][1][0].eqIdent("or")):
     rewrapLike(n[0], n[1][1])
   else:
     n
 
-proc splitCond(n: NimNode, parts: var seq[NimNode]) =
-  ## Flattens `a and b and c` into its parts.
+proc fixNamedEq(n: NimNode): NimNode =
+  ## `where(q, iso3 = "CHE")` looks like SQL, but Nim parses `a = b` as a named
+  ## argument (`ExprEqExpr`, and `(a = b)` as an assignment). Rewrite it to
+  ## `==`, which is what a SQL author means:
+  ##
+  ##   `field = value`          -> `field == value`
+  ##   `a or b or field = value`-> `a or b or field == value`
+  ##
+  ## Nim only accepts `=` in a few positions (`where(city = "x")`, at the end of
+  ## an `and`/`or` chain, inside parentheses); elsewhere it is a parse error, so
+  ## `==` remains the safe spelling.
+  if n.kind notin {nnkExprEqExpr, nnkAsgn}:
+    return n
+  let lhs = n[0]
+  let value = n[1]
+  proc eqOf(tail: NimNode): NimNode =
+    if tail.kind == nnkIdent:
+      newTree(nnkInfix, ident"==", tail, value)
+    elif tail.kind == nnkInfix and
+         (tail[0].eqIdent("and") or tail[0].eqIdent("or")):
+      newTree(nnkInfix, tail[0], tail[1], eqOf(tail[2]))
+    else:
+      error("ydbsql: `=` is not an equality in Nim - use `==`", n)
+  eqOf(lhs)
+
+proc toDnf(n: NimNode): seq[seq[NimNode]] =
+  ## Rewrites a boolean condition into disjunctive normal form: a list of
+  ## alternatives (OR), each a list of conditions (AND).
   ##
   ## `field like "p"` is a command call, so Nim parses `field like "p" and rest`
-  ## as `field(like("p" and rest))` - `normalizeCond` repairs that, and the
-  ## recursion then finds the `and` of the enclosing expression.
-  let m = normalizeCond(n)
-  if m.kind == nnkInfix and m[0].eqIdent("and"):
-    splitCond(m[1], parts)
-    splitCond(m[2], parts)
+  ## as `field(like("p" and rest))` - `normalizeCond` repairs that first.
+  let m = normalizeCond(fixNamedEq(n))
+  if m.kind == nnkPar and m.len == 1:
+    result = toDnf(m[0])
+  elif m.kind == nnkInfix and m[0].eqIdent("and"):
+    for a in toDnf(m[1]):
+      for b in toDnf(m[2]):
+        result.add a & b
   elif m.kind == nnkInfix and m[0].eqIdent("or"):
-    error("ydbsql: `or` is not supported - use `and` or separate queries", m)
+    result = toDnf(m[1])
+    result.add toDnf(m[2])
   else:
-    parts.add m
+    result.add @[m]
 
-macro where*(s: typed, cond: untyped): untyped =
-  ## Adds predicates to a query, e.g. `where(q, age > 30 and name == "Bob")`.
-  let T = rowTypeOf(s)
-  var parts: seq[NimNode]
-  splitCond(cond, parts)
+proc conditionStmt(T, altSym: NimNode, field: string, op: CompareOp,
+                   valueExpr: NimNode): NimNode =
+  ## `block: let v = valueExpr; alt.add Condition[T](...)` - one predicate.
+  let fieldLit = newLit(field)
+  let opNode = opIdent(op)
+  let valueSym = genSym(nskLet, "queryValue")
+  let test = testLambda(T, testExpression(op, ident"row", valueSym, field))
+  result = quote do:
+    block:
+      let `valueSym` = `valueExpr`
+      `altSym`.add Condition[`T`](
+        field: `fieldLit`,
+        op: `opNode`,
+        value: conditionValue(`opNode`, `valueSym`),
+        test: `test`)
 
-  let resSym = genSym(nskVar, "res")
+proc groupStmt(T: NimNode; alts: seq[seq[tuple[field: string, op: CompareOp,
+                                               value: NimNode]]]): NimNode =
+  ## Code that builds a `WhereGroup[T]` from the DNF of one `where` call.
+  let groupSym = genSym(nskVar, "group")
   var body = newStmtList()
-  for part in parts:
-    let (field, op, valueExpr) = unpackCond(part)
-    let fieldLit = newLit(field)
-    let opNode = opIdent(op)
-    let valueSym = genSym(nskLet, "queryValue")
-    let test = testLambda(T, testExpression(op, ident"row", valueSym, field))
+  for alt in alts:
+    let altSym = genSym(nskVar, "alt")
+    var conds = newStmtList()
+    for c in alt:
+      conds.add conditionStmt(T, altSym, c.field, c.op, c.value)
     body.add quote do:
       block:
-        let `valueSym` = `valueExpr`
-        `resSym`.conditions.add Condition[`T`](
-          field: `fieldLit`,
-          op: `opNode`,
-          value: conditionValue(`opNode`, `valueSym`),
-          test: `test`)
+        var `altSym`: seq[Condition[`T`]]
+        `conds`
+        `groupSym`.alternatives.add `altSym`
+  result = quote do:
+    block:
+      var `groupSym`: WhereGroup[`T`]
+      `body`
+      `groupSym`
+
+macro where*(s: typed, conds: varargs[untyped]): untyped =
+  ## Adds predicates to a query, e.g.
+  ## `where(q, age > 30 and (name == "Bob" or name == "Eve"))`.
+  ##
+  ## Conditions of one call are OR-ed / AND-ed as written, calls are AND-ed.
+  let T = rowTypeOf(s)
+  if conds.len == 0:
+    error("ydbsql: `where` expects a condition", s)
+
+  # all arguments of one call are AND-ed
+  var alts: seq[seq[tuple[field: string, op: CompareOp, value: NimNode]]]
+  var andNode: NimNode = nil
+  for c in conds:
+    let one = fixNamedEq(c)
+    andNode = if andNode.isNil: one
+              else: newTree(nnkInfix, ident"and", andNode, one)
+  if andNode.isNil:
+    error("ydbsql: `where` expects a condition", s)
+  for alt in toDnf(andNode):
+    var one: seq[tuple[field: string, op: CompareOp, value: NimNode]]
+    for part in alt:
+      one.add unpackCond(part)
+    alts.add one
+
+  let resSym = genSym(nskVar, "res")
+  let group = groupStmt(T, alts)
   result = quote do:
     block:
       var `resSym` = `s`
-      `body`
+      `resSym`.groups.add `group`
       `resSym`
 
 proc buildOrderBy(s, field: NimNode, descending: bool): NimNode =
@@ -476,6 +557,39 @@ func hasUsableIndex(c: Condition, indexed: seq[string]): bool =
   c.field in indexed and (c.op in {coEq, coStartsWith} or
                            (c.op == coLike and c.value.len > 0))
 
+func indexCondition(alt: seq[Condition], indexed: seq[string]): int =
+  ## The position of the first condition of `alt` that an index can serve,
+  ## `-1` when the alternative has to be checked by loading records.
+  for i, c in alt:
+    if hasUsableIndex(c, indexed): return i
+  -1
+
+func matches*[T](g: WhereGroup[T], row: T): bool =
+  ## True when one of the alternatives matches `row`.
+  for alt in g.alternatives:
+    var ok = true
+    for c in alt:
+      if not c.test(row):
+        ok = false
+        break
+    if ok: return true
+
+func indexPlan[T](s: Select[T], indexed: seq[string]): int =
+  ## The group whose candidates can all be produced from index hits.
+  ##
+  ## Only used when *every* alternative of the group has an indexable
+  ## condition - otherwise the index hits would not cover the group and the
+  ## table has to be scanned.
+  for gi, g in s.groups:
+    if g.alternatives.len == 0: continue
+    var usable = true
+    for alt in g.alternatives:
+      if indexCondition(alt, indexed) < 0:
+        usable = false
+        break
+    if usable: return gi
+  -1
+
 iterator records*[T: object](s: Select[T]): (seq[string], T) =
   ## Every matching record as `(key, object)`, in traversal order.
   ##
@@ -507,12 +621,12 @@ iterator records*[T: object](s: Select[T]): (seq[string], T) =
       let row = (if inPrefix(subs): tryLoadObject[T](subs, s.globalName)
                  else: none(T))
       if row.isSome:
-        var matches = true
-        for c in s.conditions:
-          if not c.test(row.get()):
-            matches = false
+        var ok = true
+        for g in s.groups:
+          if not g.matches(row.get()):
+            ok = false
             break
-        if matches:
+        if ok:
           if skip > 0:
             dec skip
           else:
@@ -532,22 +646,24 @@ iterator records*[T: object](s: Select[T]): (seq[string], T) =
           visit(subs)
         if allDone: break search
     else:
-      var usedIndex = false
-      for c in s.conditions:
-        if hasUsableIndex(c, indexed):
-          usedIndex = true
+      let plan = indexPlan(s, indexed)
+      if plan >= 0:
+        # every alternative of this group starts from an index hit, so the
+        # union of the hits is a superset of the matching records
+        var seen: HashSet[string]
+        for alt in s.groups[plan].alternatives:
+          let c = alt[indexCondition(alt, indexed)]
           if c.op == coEq:
             for subs in indexRecords[T](c.field, c.value, s.globalName):
-              visit(subs)
+              if not seen.containsOrIncl(signature(subs)):
+                visit(subs)
               if allDone: break search
           else:
-            var seen: HashSet[string]
             for subs in indexRecordsPrefix[T](c.field, c.value, s.globalName):
               if not seen.containsOrIncl(signature(subs)):
                 visit(subs)
               if allDone: break search
-          break
-      if not usedIndex:
+      else:
         for key in recordKeys(s.globalName, s.prefix, s.keyDepth):
           visit(key)
           if allDone: break search
@@ -601,7 +717,7 @@ proc deleteAll*[T: object](s: Select[T]): int =
 #-----------------------------
 
 type
-  TokKind = enum tkIdent, tkString, tkNumber, tkOp
+  TokKind = enum tkIdent, tkString, tkNumber, tkOp, tkPunct
   Token = object
     kind: TokKind
     text: string
@@ -611,8 +727,8 @@ type
     op: CompareOp
     value: string
   ParsedQuery = object
-    conds: seq[ParsedCond]
-    order: seq[(string, bool)]      # (field, descending)
+    alternatives: seq[seq[ParsedCond]]   # OR of ANDs
+    order: seq[(string, bool)]           # (field, descending)
     limit: int
     offset: int
 
@@ -638,6 +754,9 @@ proc tokenize(q: string): seq[Token] =
           text.add q[i]
           inc i
       result.add Token(kind: tkString, text: text)
+    elif c in {'(', ')'}:
+      result.add Token(kind: tkPunct, text: $c)
+      inc i
     elif c in {'=', '<', '>', '!', '*'}:
       var op = $c
       inc i
@@ -659,6 +778,90 @@ proc tokenize(q: string): seq[Token] =
       result.add Token(kind: tkIdent, text: text)
     else:
       raise newException(ValueError, "ydbsql: unexpected character '" & $c & "'")
+
+func peekTok(toks: seq[Token], pos: int): Token =
+  if pos < toks.len: toks[pos] else: Token(kind: tkIdent, text: "")
+
+func atEnd(toks: seq[Token], pos: int): bool =
+  pos >= toks.len
+
+func isKeyword(toks: seq[Token], pos: int, kw: string): bool =
+  let t = peekTok(toks, pos)
+  t.kind == tkIdent and t.text.toUpperAscii == kw
+
+func isPunct(toks: seq[Token], pos: int, p: string): bool =
+  let t = peekTok(toks, pos)
+  t.kind == tkPunct and t.text == p
+
+proc parseCond(toks: seq[Token], pos: var int): ParsedCond =
+  ## `field <op> value` or `field LIKE pattern`.
+  if atEnd(toks, pos) or peekTok(toks, pos).kind != tkIdent:
+    raise newException(ValueError, "ydbsql: a field name is expected")
+  result.field = toks[pos].text
+  inc pos
+  if atEnd(toks, pos):
+    raise newException(ValueError,
+                       "ydbsql: an operator is expected after '" & result.field & "'")
+  let t = peekTok(toks, pos)
+  if t.kind == tkOp:
+    result.op = case t.text
+      of "=", "==": coEq
+      of "!=", "<>": coNe
+      of "<": coLt
+      of "<=": coLe
+      of ">": coGt
+      of ">=": coGe
+      else: raise newException(ValueError, "ydbsql: unsupported operator '" & t.text & "'")
+    inc pos
+  elif isKeyword(toks, pos, "LIKE"):
+    inc pos
+    if atEnd(toks, pos) or peekTok(toks, pos).kind != tkString:
+      raise newException(ValueError, "ydbsql: a pattern is expected after LIKE")
+    result.op = coLike
+    result.value = toks[pos].text
+    inc pos
+    return
+  else:
+    raise newException(ValueError,
+                       "ydbsql: an operator is expected after '" & result.field & "'")
+  if atEnd(toks, pos) or peekTok(toks, pos).kind notin {tkString, tkNumber, tkIdent}:
+    raise newException(ValueError, "ydbsql: a value is expected")
+  result.value = toks[pos].text
+  inc pos
+
+proc parseOr(toks: seq[Token], pos: var int): seq[seq[ParsedCond]]
+
+proc parseTerm(toks: seq[Token], pos: var int): seq[seq[ParsedCond]] =
+  ## `( ... )` or a single condition.
+  if isPunct(toks, pos, "("):
+    inc pos
+    result = parseOr(toks, pos)
+    if not isPunct(toks, pos, ")"):
+      raise newException(ValueError, "ydbsql: ')' is expected")
+    inc pos
+  else:
+    result = @[@[parseCond(toks, pos)]]
+
+proc parseAnd(toks: seq[Token], pos: var int): seq[seq[ParsedCond]] =
+  ## `term [AND term ...]` - cross product of the alternatives.
+  var terms = @[parseTerm(toks, pos)]
+  while isKeyword(toks, pos, "AND"):
+    inc pos
+    terms.add parseTerm(toks, pos)
+  result = @[@[]]
+  for t in terms:
+    var next: seq[seq[ParsedCond]]
+    for a in result:
+      for b in t:
+        next.add a & b
+    result = next
+
+proc parseOr(toks: seq[Token], pos: var int): seq[seq[ParsedCond]] =
+  ## `term [OR term ...]` - union of the alternatives.
+  result = parseAnd(toks, pos)
+  while isKeyword(toks, pos, "OR"):
+    inc pos
+    result.add parseAnd(toks, pos)
 
 proc parseQuery(q: string): ParsedQuery =
   ## Parses `[SELECT * FROM x] [WHERE c AND c ...] [ORDER BY f [DESC], ...]
@@ -688,39 +891,7 @@ proc parseQuery(q: string): ParsedQuery =
 
   if not atEnd and peek.kind == tkIdent and peek.text.toUpperAscii == "WHERE":
     inc i
-    while true:
-      if atEnd or peek.kind != tkIdent: fail("a field name is expected")
-      let field = next().text
-      if atEnd: fail("an operator is expected after '" & field & "'")
-      var op: CompareOp
-      if peek.kind == tkOp:
-        op = case next().text
-          of "=", "==": coEq
-          of "!=", "<>": coNe
-          of "<": coLt
-          of "<=": coLe
-          of ">": coGt
-          of ">=": coGe
-          else: fail("unsupported operator")
-      elif peek.kind == tkIdent and peek.text.toUpperAscii == "LIKE":
-        inc i
-        if atEnd or peek.kind != tkString: fail("a pattern is expected after LIKE")
-        result.conds.add ParsedCond(field: field, op: coLike, value: next().text)
-        if not atEnd and peek.kind == tkIdent and peek.text.toUpperAscii == "AND":
-          inc i
-          continue
-        break
-      else:
-        fail("an operator is expected after '" & field & "'")
-      if atEnd: fail("a value is expected")
-      let value = next()
-      if value.kind notin {tkString, tkNumber, tkIdent}:
-        fail("a value is expected")
-      result.conds.add ParsedCond(field: field, op: op, value: value.text)
-      if not atEnd and peek.kind == tkIdent and peek.text.toUpperAscii == "AND":
-        inc i
-        continue
-      break
+    result.alternatives = parseOr(toks, i)
 
   if not atEnd and peek.kind == tkIdent and peek.text.toUpperAscii == "ORDER":
     inc i
@@ -765,30 +936,27 @@ macro sql*(T: typedesc, query: static string): untyped =
   let qSym = genSym(nskVar, "q")
   var body = newStmtList()
 
-  for c in parsed.conds:
-    let lit = newLit(c.value)
-    let fieldLit = newLit(c.field)
-    let opNode = opIdent(c.op)
-    # `default(T).field` - only used for its type, so that `toFieldValue`
-    # converts the query text to the field type and a wrong field name is a
-    # compile error.
-    let defaultField = newDotExpr(newCall(ident"default", rowType),
-                                  newIdentNode(c.field))
-    let valueSym = genSym(nskLet, "queryValue")
-    let test = testLambda(rowType,
-                          testExpression(c.op, ident"row", valueSym, c.field))
-    # a `LIKE` pattern is a string, everything else is converted to the field type
-    let valueExpr =
-      if c.op == coLike: lit
-      else: newCall(bindSym"toFieldValue", defaultField, lit)
+  # the text form: values are converted to the field type (`toFieldValue`), so a
+  # value that does not fit the field is a compile error, and a `LIKE` pattern
+  # stays a string
+  var alts: seq[seq[tuple[field: string, op: CompareOp, value: NimNode]]]
+  for alt in parsed.alternatives:
+    var one: seq[tuple[field: string, op: CompareOp, value: NimNode]]
+    for c in alt:
+      let lit = newLit(c.value)
+      let valueExpr =
+        if c.op == coLike: lit
+        else:
+          newCall(bindSym"toFieldValue",
+                  newDotExpr(newCall(ident"default", rowType),
+                             newIdentNode(c.field)),
+                  lit)
+      one.add (c.field, c.op, valueExpr)
+    alts.add one
+  if alts.len > 0:
+    let group = groupStmt(rowType, alts)
     body.add quote do:
-      block:
-        let `valueSym` = `valueExpr`
-        `qSym`.conditions.add Condition[`rowType`](
-          field: `fieldLit`,
-          op: `opNode`,
-          value: conditionValue(`opNode`, `valueSym`),
-          test: `test`)
+      `qSym`.groups.add `group`
 
   for (field, descending) in parsed.order:
     let callee = if descending: bindSym"orderByDesc" else: bindSym"orderBy"

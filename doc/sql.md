@@ -70,7 +70,24 @@ Supported predicates:
 | `f like v`             | SQL `LIKE` pattern: `%` any run, `_` one char | literal prefix |
 | `like(f, v)`           | the same, call syntax                         | literal prefix |
 
-Predicates are combined with `and`; there is no `or`.
+Predicates are combined with `and` and `or`; `and` binds tighter (as in SQL) and
+parentheses group:
+
+```nim
+where(city == "Bern" or city == "Zug")                       # union
+where((city == "Bern" or city == "Zug") and age > 40)        # group + AND
+where(city == "Bern" and age > 35 or name == "Frank")        # (Bern AND >35) OR Frank
+select(City).where(city == "Bern" or city == "Zug").where(age > 40)
+#   each `where` call is one group; groups are AND-ed
+```
+
+A query matches when *every* `where` group matches, and a group when at least one
+of its alternatives (the `or` branches) matches.
+
+SQL habit: `where(city = "Zug")` works too - Nim parses it as a named argument,
+which the macro rewrites to `==`. Nim only accepts `=` in some positions
+(`where(city = "x")`, at the end of an `and`/`or` chain, in parentheses), so
+`==` stays the safe spelling.
 
 `like` is a command call in Nim (`city like "%a%"` is *not* an infix operator), so
 all of these work - the parser puts the `and` in different places, the macro
@@ -86,7 +103,7 @@ where(like(city, "%a%") and iso3 == "DEU")          # call syntax
 select(City).where(city like "%a%").where(iso3 == "DEU")   # chained
 ```
 
-`or` is not supported and is reported at compile time.
+`like` combines with `or` the same way (`where(name like "%a%" or city = "Basel")`).
 
 Getting the result:
 
@@ -128,13 +145,17 @@ The traversal is chosen at runtime, in this order:
 1. **`orderBy` on an indexed field** – the index is walked in value order, so
    `LIMIT` stops early and nothing has to be sorted. YottaDB collates canonical
    numbers numerically, so an indexed numeric field is ordered numerically.
-2. **An indexable predicate** (`==` or `startsWith` on an indexed field) – only
-   the matching index entries are loaded.
+2. **An indexable predicate** (`==`, `startsWith` or `like "prefix%"` on an
+   indexed field) – only the matching index entries are loaded. With `or`, the
+   hits of all alternatives are unioned (and de-duplicated) when *every*
+   alternative has an indexable condition; as soon as one alternative has not
+   (`city == "Bern" or age > 40`), the table is scanned.
 3. **Otherwise** – the global is scanned: all record keys with `keyDepth`
    subscripts below `prefix` are loaded and filtered.
 
-Every loaded record is checked against *all* predicates, so an index hit is a
-candidate, never a trusted result (that also makes stale index entries
+Every loaded record is checked against *all* predicates (including the ones the
+index produced the candidate for), so an index hit is a candidate, never a
+trusted result (that also makes stale index entries
 harmless). A query uses at most one index; the remaining predicates are applied
 to the loaded records.
 
@@ -171,7 +192,8 @@ discard select(Person).where(city == "Zug").deleteAll
 
 - Only top level fields can be used in `where`/`orderBy` (a nested object is
   not addressable as `profile.customerType`).
-- No `or`, no joins, no projections, no aggregation.
+- No joins, no projections, no aggregation. A query uses one index group; an
+  `or` chain is only index-served when every alternative is indexable.
 - `endswith`/`%x` has no index support (full scan), and `like`/`startsWith`
   only use an index for the literal prefix of the pattern (`"%heim%"` scans,
   `"Heim%"` walks the index).

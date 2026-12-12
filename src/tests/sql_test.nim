@@ -110,6 +110,47 @@ proc testLike() =
   assert sql(Person, "WHERE name LIKE '%o%'").mapIt(it.name).sorted == @["Bob", "Carol"]
   assert sql(Person, "WHERE name LIKE 'C%' AND age < 30").mapIt(it.name) == @["Carol"]
 
+proc testOr() =
+  setup()
+  # OR of two index hits (PEOPLE: Bern = Alice, Bob, Grace; Zug = Carol, Dave)
+  assert select(Person).where(city == "Bern" or city == "Zug").all.names.sorted ==
+         @["Alice", "Bob", "Carol", "Dave", "Grace"]
+  assert select(Person).where(city == "Bern" or city == "Zug" or city == "Basel").count == 7
+  # one alternative is not indexable -> scan, still correct
+  assert select(Person).where(city == "Bern" or age > 50).all.names.sorted ==
+         @["Alice", "Bob", "Dave", "Grace"]
+  # `and` binds tighter than `or`
+  assert select(Person).where(city == "Bern" and age > 35 or name == "Frank").all.names.sorted ==
+         @["Bob", "Frank", "Grace"]
+  # parentheses
+  assert select(Person).where((city == "Bern" or city == "Zug") and age > 40).all.names.sorted ==
+         @["Bob", "Dave", "Grace"]
+  # chained `where` calls are AND-ed
+  assert select(Person).where(city == "Bern" or city == "Zug").where(age > 40).all.names.sorted ==
+         @["Bob", "Dave", "Grace"]
+  # OR combined with `like`
+  assert select(Person).where(name like "%a%" or city == "Basel").all.names.sorted ==
+         @["Carol", "Dave", "Eve", "Frank", "Grace"]
+  # the SQL spelling `field = value` (parsed as a named argument by Nim)
+  assert select(Person).where(city == "Bern" or city = "Zug").count == 5
+  assert select(Person).where(city = "Zug").count == 2
+  assert select(Person).where(city = "Bern", age > 35).all.names.sorted == @["Bob", "Grace"]
+  assert select(Person).where((city = "Bern") or (city = "Zug")).count == 5
+
+  # text form
+  assert sql(Person, "WHERE city = 'Bern' OR city = 'Zug'").mapIt(it.name).sorted ==
+         @["Alice", "Bob", "Carol", "Dave", "Grace"]
+  assert sql(Person, "WHERE city = 'Bern' OR city = 'Zug' AND age > 40").mapIt(it.name).sorted ==
+         @["Alice", "Bob", "Dave", "Grace"]
+  assert sql(Person, "WHERE (city = 'Bern' OR city = 'Zug') AND age > 40").mapIt(it.name).sorted ==
+         @["Bob", "Dave", "Grace"]
+  assert sql(Person, "WHERE (city = 'Bern' AND (age > 20 OR age < 10)) OR name = 'Frank'").mapIt(it.name).sorted ==
+         @["Alice", "Bob", "Frank", "Grace"]
+
+  # deleteAll through an OR
+  assert select(Person).where(city == "Bern" or city == "Zug").deleteAll == 5
+  assert select(Person).all.names.sorted == @["Eve", "Frank"]
+
 proc testOrderBy() =
   setup()
   # indexed field: the index walk is already ordered
@@ -209,6 +250,7 @@ when isMainModule:
     test "where (scan)": testWhereScan()
     test "where (index)": testWhereIndex()
     test "like": testLike()
+    test "or": testOr()
     test "order by": testOrderBy()
     test "first and iterators": testFirstAndItems()
     test "delete all": testDeleteAll()

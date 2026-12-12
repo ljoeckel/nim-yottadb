@@ -69,8 +69,16 @@
   - `like` combines with `and` in any position
     (`where(city like "%a%" and iso3 == "DEU" and age > 1)`): because `like` is
     a command call in Nim, the parser moves the `and` into the pattern, which
-    the macro rewrites back (`normalizeCond`/`splitCond`). `or` is rejected
-    with a clear compile error.
+    the macro rewrites back (`normalizeCond`/`toDnf`).
+  - `or` and parentheses: `where(city == "Bern" or city == "Zug")`,
+    `where((a == 1 or b == 2) and c == 3)`. The condition of a `where` call is
+    rewritten into disjunctive normal form (`Select.groups`), `and` binds
+    tighter than `or`, `where` calls are AND-ed. In the text form `OR` and
+    parentheses are parsed too. When every alternative of an `or` has an
+    indexable condition, the index hits are unioned and de-duplicated,
+    otherwise the table is scanned.
+  - SQL spelling `field = value` is accepted as `==` (Nim parses it as a named
+    argument; the macro rewrites it) where Nim allows it.
 - Index entries now store the **record key** instead of the id field value:
   `^<Table><FIELD>(value, record subscripts...)`. This is what makes an index
   hit loadable for multi subscript records (`saveObject(@[country, city], o)`),
