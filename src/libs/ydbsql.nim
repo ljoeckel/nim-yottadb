@@ -22,7 +22,7 @@
 ## `contains` and their conjunction with `and`. Disjunctions and joins are not
 ## supported.
 
-import std/[algorithm, macros, options, sets, strutils]
+import std/[algorithm, macros, options, sets, strutils, tables]
 
 import ydbimpl
 import ydbtypes
@@ -711,6 +711,229 @@ proc deleteAll*[T: object](s: Select[T]): int =
   for (key, _) in s.records:
     deleteObject[T](key, s.globalName)
     inc result
+
+#-----------------------------
+# Grouping / aggregation
+#-----------------------------
+
+type
+  AggKind = enum aggSum, aggCount, aggMin, aggMax, aggAvg
+
+  AggSpec = object
+    kind: AggKind
+    field: string     ## aggregated field ("" for `count()`)
+    alias: string     ## field name in the result row
+
+proc aggKind(name: string): AggKind =
+  case name
+  of "sum": aggSum
+  of "count": aggCount
+  of "min": aggMin
+  of "max": aggMax
+  of "avg", "mean": aggAvg
+  else:
+    raise newException(ValueError,
+                       "ydbsql: unsupported aggregate '" & name & "'")
+
+macro groupBy*(s: typed, specs: varargs[untyped]): untyped =
+  ## Groups the matching records and aggregates them, e.g.
+  ##
+  ## .. code-block:: nim
+  ##   for r in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
+  ##     echo r.iso3, " ", r.population          # population = total per country
+  ##
+  ##   for r in select(Person).groupBy(city, n = count(), avgAge = avg(age)):
+  ##     echo r.city, " ", r.n, " ", r.avgAge
+  ##
+  ## Plain field names are the group keys, `sum`, `min`, `max`, `avg`/`mean` and
+  ## `count()` the aggregates. An aggregate is named after its field unless a
+  ## name is given (`total = sum(population)`). Without an aggregate the query
+  ## returns the distinct key values (`SELECT DISTINCT`).
+  ##
+  ## The result is a `seq` of named tuples, sorted by the group keys. The rows
+  ## are the ones the query selects, so `where`, `orderBy`, `limit` and
+  ## `offset` apply to the input of the aggregation.
+  let T = rowTypeOf(s)
+
+  var keys: seq[string]
+  var aggs: seq[AggSpec]
+  for spec in specs:
+    var n = spec
+    var alias = ""
+    if n.kind in {nnkExprEqExpr, nnkAsgn}:      # `total = sum(population)`
+      if n[0].kind != nnkIdent:
+        error("ydbsql: an aggregate alias must be a name", n[0])
+      alias = n[0].strVal
+      n = n[1]
+    if n.kind == nnkIdent:
+      keys.add n.strVal
+    elif n.kind == nnkCall and n[0].kind == nnkIdent:
+      let kind = try: aggKind(n[0].strVal)
+                 except ValueError as e: error(e.msg)
+      var field = ""
+      if n.len == 2:
+        if n[1].kind != nnkIdent:
+          error("ydbsql: an aggregate takes a field name", n[1])
+        field = n[1].strVal
+      elif n.len != 1:
+        error("ydbsql: an aggregate takes a field name", n)
+      if field.len == 0 and kind != aggCount:
+        error("ydbsql: '" & n[0].strVal & "' needs a field", n)
+      var name = alias
+      if name.len == 0:
+        name = if kind == aggCount and field.len == 0: "count" else: field
+      aggs.add AggSpec(kind: kind, field: field, alias: name)
+    else:
+      error("ydbsql: groupBy expects field names and aggregates", n)
+
+  if keys.len == 0:
+    error("ydbsql: groupBy needs at least one field to group by", s)
+
+  # ---- type expressions: typeof(sample.field), int, float -----------------
+  # `T` comes from `getTypeInst`, so it can only be used in type positions -
+  # a default value of it gives us the field types (`typeof(sample.field)`).
+  let sampleSym = genSym(nskVar, "sample")
+  let itemSym = genSym(nskForVar, "item")
+  let recSym = genSym(nskLet, "rec")
+  let idxSym = genSym(nskForVar, "i")
+  proc fieldType(field: string): NimNode =
+    newCall(ident"typeof", newDotExpr(sampleSym, ident(field)))
+
+  let keyTy = newNimNode(nnkTupleTy)
+  let rowTy = newNimNode(nnkTupleTy)
+  for k in keys:
+    keyTy.add newIdentDefs(ident(k), fieldType(k))
+    rowTy.add newIdentDefs(ident(k), fieldType(k))
+  for a in aggs:
+    let t = case a.kind
+      of aggCount: ident"int"
+      of aggAvg: ident"float"
+      else: fieldType(a.field)
+    rowTy.add newIdentDefs(ident(a.alias), t)
+
+  let keyLit = nnkTupleConstr.newTree()
+  let rowInit = nnkTupleConstr.newTree()
+  for k in keys:
+    keyLit.add newDotExpr(recSym, ident(k))
+    rowInit.add newTree(nnkExprColonExpr, ident(k), newDotExpr(recSym, ident(k)))
+  for a in aggs:
+    let init = case a.kind
+      of aggSum: newCall(ident"default", fieldType(a.field))
+      of aggCount: newLit(0)
+      of aggMin, aggMax: newDotExpr(recSym, ident(a.field))
+      of aggAvg: newLit(0.0)
+    rowInit.add newTree(nnkExprColonExpr, ident(a.alias), init)
+
+  # ---- accumulators ------------------------------------------------------
+  let rowsSym = genSym(nskVar, "rows")
+  let indexSym = genSym(nskVar, "groupIndex")
+  let keySym = genSym(nskLet, "groupKey")
+  let posSym = genSym(nskVar, "pos")
+
+  var avgSums, avgCounts, avgDecls: seq[NimNode]
+  for i in 0 ..< aggs.len:
+    if aggs[i].kind == aggAvg:
+      let sumsSym = genSym(nskVar, "avgSum" & $i)
+      let countsSym = genSym(nskVar, "avgCount" & $i)
+      avgSums.add sumsSym
+      avgCounts.add countsSym
+      let sumsTy = newTree(nnkBracketExpr, bindSym"Table", keyTy, ident"float")
+      let countsTy = newTree(nnkBracketExpr, bindSym"Table", keyTy, ident"int")
+      avgDecls.add quote do:
+        var `sumsSym`: `sumsTy`
+        var `countsSym`: `countsTy`
+
+  var updates = newStmtList()
+  var avgPos = 0
+  for a in aggs:
+    let aliasId = ident(a.alias)
+    let access = newDotExpr(newTree(nnkBracketExpr, rowsSym, posSym), aliasId)
+    let field = newDotExpr(recSym, ident(a.field))
+    case a.kind
+    of aggSum:
+      updates.add newAssignment(access, newCall(ident"+", access, field))
+    of aggCount:
+      updates.add newCall(ident"inc", access)
+    of aggMin:
+      updates.add quote do:
+        if `field` < `access`:
+          `access` = `field`
+    of aggMax:
+      updates.add quote do:
+        if `field` > `access`:
+          `access` = `field`
+    of aggAvg:
+      let sumsSym = avgSums[avgPos]
+      let countsSym = avgCounts[avgPos]
+      inc avgPos
+      let asFloat = newCall(ident"float", field)
+      let sumValue = newCall(bindSym"getOrDefault", sumsSym, keySym)
+      let countValue = newCall(bindSym"getOrDefault", countsSym, keySym)
+      updates.add quote do:
+        `sumsSym`[`keySym`] = `sumValue` + `asFloat`
+        `countsSym`[`keySym`] = `countValue` + 1
+
+  # finalise `avg` once the group is complete, then sort by the group keys
+  var finalise = newStmtList()
+  avgPos = 0
+  for a in aggs:
+    if a.kind == aggAvg:
+      let sumsSym = avgSums[avgPos]
+      let countsSym = avgCounts[avgPos]
+      inc avgPos
+      let rowAt = newTree(nnkBracketExpr, rowsSym, idxSym)
+      let target = newDotExpr(rowAt, ident(a.alias))
+      let keyOfRow = nnkTupleConstr.newTree()
+      for k in keys:
+        keyOfRow.add newDotExpr(newTree(nnkBracketExpr, rowsSym, idxSym), ident(k))
+      let sumOf = newCall(bindSym"getOrDefault", sumsSym, keySym)
+      let countOf = newCall(ident"float",
+                            newCall(bindSym"getOrDefault", countsSym, keySym))
+      finalise.add quote do:
+        block:
+          let `keySym` = `keyOfRow`
+          `target` = `sumOf` / `countOf`
+
+  var cmpBody = newStmtList()
+  for k in keys:
+    let aK = newDotExpr(ident"a", ident(k))
+    let bK = newDotExpr(ident"b", ident(k))
+    cmpBody.add quote do:
+      result = cmp(`aK`, `bK`)
+      if result != 0: return
+
+  let rowsTy = newTree(nnkBracketExpr, bindSym"seq", rowTy)
+  let tableTy = newTree(nnkBracketExpr, bindSym"Table", keyTy, ident"int")
+
+  let cmpFn = lambdaOf(ident"int",
+                       [newIdentDefs(ident"a", rowTy), newIdentDefs(ident"b", rowTy)],
+                       cmpBody)
+  let sortCall = newCall(bindSym"sort", rowsSym, cmpFn)
+
+  let hasKeySym = bindSym"hasKey"
+  let avgDeclsNode = newStmtList()
+  for d in avgDecls: avgDeclsNode.add d
+  result = quote do:
+    block:
+      var `sampleSym` {.used.}: `T`
+      var `rowsSym`: `rowsTy`
+      var `indexSym`: `tableTy`
+      `avgDeclsNode`
+      for `itemSym` in `s`.records:
+        let `recSym` = `itemSym`[1]
+        let `keySym` = `keyLit`
+        var `posSym` = -1
+        if `hasKeySym`(`indexSym`, `keySym`):
+          `posSym` = `indexSym`[`keySym`]
+        else:
+          `posSym` = `rowsSym`.len
+          `indexSym`[`keySym`] = `posSym`
+          `rowsSym`.add `rowInit`
+        `updates`
+      for `idxSym` in 0 ..< `rowsSym`.len:
+        `finalise`
+      `sortCall`
+      `rowsSym`
 
 #-----------------------------
 # Text form

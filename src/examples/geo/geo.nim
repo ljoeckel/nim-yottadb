@@ -109,3 +109,38 @@ if isMainModule:
     for c in select(City, keyDepth = 2).where(iso3 == "DEU" or iso3 = "CHE"):
         echo c.iso3," ", c.population
 
+    for r in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
+        echo r.iso3," ", r.population    # total population per country
+
+    for r in select(City, keyDepth = 2).groupBy(iso3, total = sum(population),
+                                                cities = count(),
+                                                biggest = max(population),
+                                                mean = avg(population)):
+        echo r.iso3," total population:", r.total, " # cities:", r.cities,
+             " biggest:", r.biggest, " mean:", r.mean
+    
+
+    for r in select(City, keyDepth = 2).groupBy(iso3, admin_name, sum(population)):
+        echo r.iso3," ", r.admin_name, " ", r.population
+
+    for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population)):
+        echo r.iso3," ", r.admin_name, " ", r.population
+
+    var total = 0
+    for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population)):
+        echo r.iso3," ", r.admin_name, " ", r.population
+        inc(total, r.population)
+    echo "Total population=", total
+
+    # Subquery
+    # sum(population) = for country
+    for country in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
+        # sum(population) = for admin_name
+        for r in select(City, keyDepth = 2).where(iso3 == country.iso3).groupBy(iso3, admin_name, sum(population)):
+            echo r
+        echo country
+
+    for r in select(City, keyDepth = 2).groupBy(iso3, admin_name, n = count()):
+        echo r.iso3," ", r.admin_name," n=", r.n
+
+

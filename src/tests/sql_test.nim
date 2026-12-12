@@ -1,4 +1,4 @@
-import std/[unittest, strutils, algorithm, options, sequtils]
+import std/[unittest, strutils, algorithm, options, sequtils, math]
 import yottadb
 
 # Tests for the SQL-like query layer (`ydbsql`).
@@ -151,6 +151,43 @@ proc testOr() =
   assert select(Person).where(city == "Bern" or city == "Zug").deleteAll == 5
   assert select(Person).all.names.sorted == @["Eve", "Frank"]
 
+proc testGroupBy() =
+  setup()
+  # PEOPLE: Bern Alice 30, Bob 42, Grace 61 | Basel Eve 42, Frank 19 | Zug Carol 27, Dave 55
+  let byCity = select(Person).groupBy(city, n = count(), total = sum(age))
+  assert byCity.len == 3
+  assert byCity.mapIt(it.city) == @["Basel", "Bern", "Zug"]   # sorted by the key
+  assert byCity[0].n == 2 and byCity[0].total == 61
+  assert byCity[1].n == 3 and byCity[1].total == 133
+  assert byCity[2].n == 2 and byCity[2].total == 82
+
+  # an aggregate without an alias keeps the field name
+  let totals = select(Person).groupBy(city, sum(age))
+  assert totals[1].city == "Bern" and totals[1].age == 133
+
+  # min / max / avg
+  let stats = select(Person).groupBy(city, lo = min(age), hi = max(age), mean = avg(age))
+  assert stats[2].lo == 27 and stats[2].hi == 55
+  assert abs(stats[2].mean - 41.0) < 0.0001
+  assert abs(stats[0].mean - 30.5) < 0.0001
+
+  # the query's predicates, ordering and paging feed the aggregation
+  let filtered = select(Person).where(age > 40).groupBy(city, n = count())
+  assert filtered.mapIt(it.n).sum == 4    # Bob, Dave, Eve, Grace
+  let limited = select(Person).orderBy(age).limit(3).groupBy(city, n = count())
+  assert limited.mapIt(it.n).sum == 3
+
+  # index served input (city is indexed)
+  assert select(Person).where(city == "Bern").groupBy(city, total = sum(age))[0].total == 133
+
+  # two group keys
+  let byCityName = select(Person).groupBy(city, name, n = count())
+  assert byCityName.len == 7
+  assert byCityName[0].city == "Basel" and byCityName[0].name == "Eve"
+
+  # without an aggregate: the distinct key values
+  assert select(Person).groupBy(city).mapIt(it.city) == @["Basel", "Bern", "Zug"]
+
 proc testOrderBy() =
   setup()
   # indexed field: the index walk is already ordered
@@ -251,6 +288,7 @@ when isMainModule:
     test "where (index)": testWhereIndex()
     test "like": testLike()
     test "or": testOr()
+    test "group by": testGroupBy()
     test "order by": testOrderBy()
     test "first and iterators": testFirstAndItems()
     test "delete all": testDeleteAll()

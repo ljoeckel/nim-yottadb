@@ -115,6 +115,58 @@ q.deleteAll  # int, deletes every matching record incl. its index entries
 for row in q: ...   # iterator
 ```
 
+## Grouping and aggregation
+
+`groupBy` aggregates the rows the query selects and returns a `seq` of named
+tuples, sorted by the group keys:
+
+```nim
+# total population per country (`iso3` is a field of City)
+for r in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
+  echo r.iso3, " ", r.population       # r.population is the sum
+```
+
+Plain field names are the group keys, the rest are aggregates:
+
+| aggregate | meaning |
+| --- | --- |
+| `sum(f)` | sum of `f`(numbers; `+=` for anything else) |
+| `count()` | number of records in the group (also `count(f)`) |
+| `min(f)`, `max(f)` | smallest / largest value (`<`/`>`) |
+| `avg(f)`, `mean(f)` | arithmetic mean, always a `float` |
+
+An aggregate is named after its field, or explicitly with `name = agg(field)`:
+
+```nim
+for r in select(City, keyDepth = 2).groupBy(iso3, adm = admin_name,
+                                            cities = count(),
+                                            total = sum(population),
+                                            biggest = max(population)):
+  echo r.iso3, "/", r.adm, ": ", r.cities, " cities, ", r.total, " people"
+
+# without an aggregate the distinct key values are returned (SELECT DISTINCT)
+for r in select(City, keyDepth = 2).groupBy(iso3):
+  echo r.iso3
+```
+
+The aggregation runs over the records the query selects, so filters, ordering
+and paging apply to its *input*:
+
+```nim
+select(Person).where(age > 40).groupBy(city, n = count())
+select(Person).orderBy(age).limit(100).groupBy(city, oldest = max(age))
+```
+
+The result is a `seq`, so it can be sorted or sliced afterwards:
+
+```nim
+var rows = select(City, keyDepth = 2).groupBy(iso3, total = sum(population))
+rows.sort(proc (a, b: auto): int = cmp(b.total, a.total))   # import std/algorithm
+for r in rows[0 .. 4]: echo r.iso3, " ", r.total
+```
+
+There is no `having` and no `ORDER BY <aggregate>`; sort the result.
+
 ## The text form
 
 ```nim

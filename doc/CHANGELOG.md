@@ -79,6 +79,13 @@
     otherwise the table is scanned.
   - SQL spelling `field = value` is accepted as `==` (Nim parses it as a named
     argument; the macro rewrites it) where Nim allows it.
+  - `groupBy` with aggregation: `select(City, keyDepth = 2).groupBy(iso3,
+    sum(population))` returns a `seq` of named tuples with the group keys and
+    the aggregates, sorted by the keys. Aggregates: `sum`, `min`, `max`,
+    `avg`/`mean`, `count()`, optionally renamed with `name = agg(field)`.
+    Without an aggregate `groupBy(key)` returns the distinct key values. The
+    aggregation consumes the query result, so `where`/`orderBy`/`limit` filter
+    its input.
 - Index entries now store the **record key** instead of the id field value:
   `^<Table><FIELD>(value, record subscripts...)`. This is what makes an index
   hit loadable for multi subscript records (`saveObject(@[country, city], o)`),
