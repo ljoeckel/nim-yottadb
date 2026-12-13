@@ -7,7 +7,7 @@ type
 
     Order = object
         order_id: int
-        user_id: int
+        user_id {.INDEX: "order_id".}: int   # indexed as ^OrderUSERID
         item: string
 
 proc newUser(id: int, name: string, city: string): User =
@@ -19,6 +19,7 @@ saveObject(1, newUser(1, "Lothar Joeckel", "Hamburg"))
 saveObject(2, newUser(2, "Sebastian Hoffmann", "Berlin"))
 saveObject(3, newUser(3, "Hans Müller", "Berlin"))
 saveObject(4, newUser(4, "Dietmar Schönberg", "Hamburg"))
+saveObject(5, newUser(5, "Karl Heinz", "Frankfurt"))
 
 saveObject(1, newOrder(1, 1, "Laptop"))
 saveObject(2, newOrder(2, 1, "Laptop Case"))
@@ -37,6 +38,14 @@ for order in select(Order):
 echo "-- inner join"
 for (user, order) in select(User).join(Order, id == user_id):
     echo user.name, " buys ", order.item
+
+echo "-- inner join by city"
+for (user, order) in select(User).join(Order, id == user_id):
+    echo user.name, " buys ", order.item
+
+echo "-- customers by City --"
+for user in select(User).groupBy(city, n = count()):
+    echo user
 
 echo "-- only Berlin customers"
 for (user, order) in select(User).where(city == "Berlin").join(Order, id == user_id):

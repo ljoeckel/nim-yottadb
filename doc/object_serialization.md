@@ -82,6 +82,12 @@ so a record saved as `saveObject(@["CH", "Zug"], city)` is indexed as
 text; enums (including `bool`) are indexed by their ordinal and numbers by their
 canonical text, so they also sort numerically.
 
+`<FIELD>` is the field name upper cased with everything that a YottaDB global
+name cannot contain removed, so a field `user_id` is indexed as `^OrderUSERID`
+(YottaDB allows only letters and digits in a global name). Two fields of one
+type cannot collide that way, because Nim identifiers ignore underscores and
+compare case insensitively.
+
 Indexes can be used by the query layer, see [sql.md](sql.md).
 ```
 List ^RegistrationEMAIL

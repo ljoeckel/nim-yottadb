@@ -131,7 +131,13 @@
 - Performance: point operations go through one thread-local view key and each
   subscript walk allocates one cursor key. Saving a record is ~25% faster,
   loading it ~2x faster.
+- Index global names are now derived with `indexNamePart` (field name upper
+  cased, everything YottaDB does not allow removed), so a field with an
+  underscore in its name can be indexed: `user_id {.INDEX: "id".}` is stored in
+  `^OrderUSERID` instead of the invalid `^OrderUSER_ID`. All-alphanumeric field
+  names keep the global they had, so no data has to be migrated.
 - New public helpers for query layers: `indexGlobal`, `indexValueOf`,
+  `indexNamePart`,
   `indexRecords`, `indexRecordsPrefix`, `indexAll`, `tryLoadObject` and
   `deleteObject` with an explicit global name.
 

@@ -312,8 +312,8 @@ discard select(Person).where(city == "Zug").deleteAll
 - A join takes exactly one equality condition (no `AND`/`OR` in `ON`, no outer
   joins) and joins two tables, not a chain of them. Joins cannot be combined
   with `groupBy`.
-- The index of a field is `^<Table><FIELD>`, so only alphanumeric field names
-  can be indexed (YottaDB rejects `^OrderUSER_ID`).
+- The index of a field is `^<Table><FIELD>`, where `<FIELD>` is the field name
+  upper cased without underscores (`user_id` -> `^OrderUSERID`).
 - No joins and no projections. A query uses one index group; an
   `or` chain is only index-served when every alternative is indexable.
 - `endswith`/`%x` has no index support (full scan), and `like`/`startsWith`

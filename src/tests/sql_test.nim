@@ -340,7 +340,10 @@ proc testNestedFields() =
   Kill: ^Employee
   Kill: ^EmployeeNAME
 
-# Joins: `select(User).join(Order, id == customerId)`
+# Joins: `select(User).join(Order, id == customer_id)`
+#
+# `Sale.customer_id` is also the check that a field name with an underscore can
+# be indexed: the index global is `^SaleCUSTOMERID` (see `indexNamePart`).
 
 type
   Customer = object
@@ -349,7 +352,7 @@ type
     city: string
   Sale = object
     saleId: int
-    customerId {.INDEX: "saleId".}: int
+    customer_id {.INDEX: "saleId".}: int
     item: string
 
 const CUSTOMERS = [(1, "Ann", "Bern"), (2, "Ben", "Zug"),
@@ -358,60 +361,62 @@ const SALES = [(10, 1, "Laptop"), (11, 1, "Case"), (12, 2, "Mouse"),
                (13, 3, "HDD 1TB"), (14, 3, "HDD 8TB")]
 
 proc setupJoin() =
+  assert indexGlobal[Sale]("customer_id") == "^SaleCUSTOMERID"
+  assert indexGlobal[Sale]("saleId") == "^SaleSALEID"
   Kill: ^Customer
   Kill: ^Sale
   Kill: ^SaleCUSTOMERID
   for c in CUSTOMERS:
     saveObject(c[0], Customer(id: c[0], name: c[1], city: c[2]))
   for s in SALES:
-    saveObject(s[0], Sale(saleId: s[0], customerId: s[1], item: s[2]))
+    saveObject(s[0], Sale(saleId: s[0], customer_id: s[1], item: s[2]))
 
 proc testJoin() =
   setupJoin()
   # SELECT customer.name, sale.item FROM customer
-  #   INNER JOIN sale ON customer.id = sale.customerId
+  #   INNER JOIN sale ON customer.id = sale.customer_id
   var pairs: seq[string]
-  for (c, s) in select(Customer).join(Sale, id == customerId):
+  for (c, s) in select(Customer).join(Sale, id == customer_id):
     pairs.add c.name & "/" & s.item
   assert pairs == @["Ann/Laptop", "Ann/Case", "Ben/Mouse",
                     "Cid/HDD 1TB", "Cid/HDD 8TB"]   # Dee has no sale
 
   # the condition may be written in either order, optionally qualified
   pairs = @[]
-  for (c, s) in select(Customer).join(Sale, customerId == id):
+  for (c, s) in select(Customer).join(Sale, customer_id == id):
     pairs.add c.name & "/" & s.item
   assert pairs.len == 5
   pairs = @[]
-  for (c, s) in select(Customer).join(Sale, Customer.id == Sale.customerId):
+  for (c, s) in select(Customer).join(Sale, Customer.id == Sale.customer_id):
     pairs.add c.name & "/" & s.item
   assert pairs.len == 5
 
   # filters on either side
   pairs = @[]
-  for (c, s) in select(Customer).where(city == "Bern").join(Sale, id == customerId):
+  for (c, s) in select(Customer).where(city == "Bern").join(Sale, id == customer_id):
     pairs.add c.name & "/" & s.item
   assert pairs == @["Ann/Laptop", "Ann/Case"]
   pairs = @[]
-  for (c, s) in join(Customer, select(Sale).where(item like "HDD%"), id == customerId):
+  for (c, s) in join(Customer, select(Sale).where(item like "HDD%"), id == customer_id):
     pairs.add c.name & "/" & s.item
   assert pairs == @["Cid/HDD 1TB", "Cid/HDD 8TB"]
 
   # the right side's order applies per left row
   pairs = @[]
-  for (c, s) in join(Customer, select(Sale).orderByDesc(item), id == customerId):
+  for (c, s) in join(Customer, select(Sale).orderByDesc(item), id == customer_id):
     pairs.add c.name & "/" & s.item
   assert pairs == @["Ann/Laptop", "Ann/Case", "Ben/Mouse",
                     "Cid/HDD 8TB", "Cid/HDD 1TB"]
 
   # result helpers
-  assert select(Customer).join(Sale, id == customerId).count == 5
-  assert select(Customer).join(Sale, id == customerId).all.len == 5
-  let one = select(Customer).join(Sale, id == customerId).first
+  assert select(Customer).join(Sale, id == customer_id).count == 5
+  assert select(Customer).join(Sale, id == customer_id).all.len == 5
+  let one = select(Customer).join(Sale, id == customer_id).first
   assert one.isSome and one.get()[0].name == "Ann" and one.get()[1].item == "Laptop"
 
   # the right join field has no index here -> one filtered scan per left row
   pairs = @[]
-  for (s, c) in select(Sale).join(Customer, customerId == id):
+  for (s, c) in select(Sale).join(Customer, customer_id == id):
     pairs.add c.name & "/" & s.item
   assert pairs.len == 5 and pairs[0] == "Ann/Laptop"
 

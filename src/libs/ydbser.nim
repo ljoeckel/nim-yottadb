@@ -94,7 +94,9 @@ proc walkKey(name: string, subs: openArray[string]): YdbKey =
 
 template INDEX*(id: string) {.pragma.}
 ## Marks a field as indexed: `name {.INDEX: "id".}: string` keeps
-## `^<Table>NAME(value, id)` up to date on save/delete.
+## `^<Table>NAME(value, id)` up to date on save/delete. The field name is
+## upper cased and stripped of everything that a YottaDB global name cannot
+## contain, so `user_id` is indexed as `^<Table>USERID`.
 
 type
   IndexEntry = object
@@ -106,6 +108,23 @@ func tableName(global: string): string =
   ## The data global without the leading `^`.
   if global.startsWith("^"): global[1 .. ^1] else: global
 
+func indexNamePart*(field: string): string =
+  ## The part of an index global that comes from the field name: `name` ->
+  ## "NAME", `user_id` -> "USERID".
+  ##
+  ## A YottaDB global name may only contain letters and digits, so underscores
+  ## and everything else are dropped. That cannot make two fields of one type
+  ## collide: Nim identifiers ignore underscores and compare case insensitively
+  ## (except for the first character), so `user_id`, `userId` and `USERID` are
+  ## the same field name for the compiler.
+  for c in field:
+    if c.isAlphaNumeric:
+      result.add toUpperAscii(c)
+    elif c != '_':
+      raise newException(ValueError,
+        "ydbser: the field name '" & field & "' cannot be used as an index " &
+        "name - it may only contain letters, digits and '_'")
+
 func indexValueOf*[T](x: T): string =
   ## Canonical text of an indexed value - what `addIndex` stores as the first
   ## index subscript and what a query has to look up. Enums (including `bool`)
@@ -115,12 +134,13 @@ func indexValueOf*[T](x: T): string =
   else: $x
 
 proc indexGlobal*[T](field: string, globalName: string = $typeof(T)): string =
-  ## The global that indexes `field` of `T`, e.g. `"^CityCITY"`.
+  ## The global that indexes `field` of `T`, e.g. `"^CityCITY"` (or
+  ## `"^OrderUSERID"` for a field `user_id`).
   ##
   ## The layout of an entry is `^<Table><FIELD>(value, record subs...)` - the
   ## record key is stored as index subscripts, so any (multi subscript) record
   ## can be loaded from an index hit.
-  "^" & tableName(globalName) & toUpper(field)
+  "^" & tableName(globalName) & indexNamePart(field)
 
 proc indexEntries[T](global: string, o: T): seq[IndexEntry] =
   ## The index globals maintained for `T`, derived from the `{.INDEX: "id".}`
@@ -129,7 +149,8 @@ proc indexEntries[T](global: string, o: T): seq[IndexEntry] =
     when value.hasCustomPragma(INDEX):
       result.add IndexEntry(field: name,
                             idField: value.getCustomPragmaVal(INDEX),
-                            indexGlobal: "^" & tableName(global) & toUpper(name))
+                            indexGlobal: "^" & tableName(global) &
+                                         indexNamePart(name))
 
 proc storedValues(global: string, subs: openArray[string],
                   field: string): seq[string] =
