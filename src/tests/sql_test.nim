@@ -358,7 +358,8 @@ type
 const CUSTOMERS = [(1, "Ann", "Bern"), (2, "Ben", "Zug"),
                    (3, "Cid", "Basel"), (4, "Dee", "Bern")]
 const SALES = [(10, 1, "Laptop"), (11, 1, "Case"), (12, 2, "Mouse"),
-               (13, 3, "HDD 1TB"), (14, 3, "HDD 8TB")]
+               (13, 3, "HDD 1TB"), (14, 3, "HDD 8TB"),
+               (15, 99, "Ghost")]        # no customer 99
 
 proc setupJoin() =
   assert indexGlobal[Sale]("customer_id") == "^SaleCUSTOMERID"
@@ -419,6 +420,47 @@ proc testJoin() =
   for (s, c) in select(Sale).join(Customer, customer_id == id):
     pairs.add c.name & "/" & s.item
   assert pairs.len == 5 and pairs[0] == "Ann/Laptop"
+
+  # LEFT JOIN: every customer, with `none` when there is no sale
+  var leftRows: seq[string]
+  for (c, s) in select(Customer).leftJoin(Sale, id == customer_id):
+    leftRows.add c.name & "/" & (if s.isSome: s.get().item else: "-")
+  assert leftRows == @["Ann/Laptop", "Ann/Case", "Ben/Mouse",
+                       "Cid/HDD 1TB", "Cid/HDD 8TB", "Dee/-"]
+  assert select(Customer).leftJoin(Sale, id == customer_id).count == 6
+  assert select(Customer).leftJoin(Sale, id == customer_id).all.len == 6
+  # a left row without a match is yielded once with `none`
+  var noSale: seq[string]
+  for (c, s) in select(Customer).where(city == "Bern").leftJoin(Sale, id == customer_id):
+    if s.isNone: noSale.add c.name
+  assert noSale == @["Dee"]
+
+  # RIGHT JOIN: every sale, with `none` when no customer matches
+  var rightRows: seq[string]
+  for (c, s) in select(Customer).rightJoin(Sale, id == customer_id):
+    rightRows.add (if c.isSome: c.get().name else: "?") & "/" & s.item
+  assert rightRows == @["Ann/Laptop", "Ann/Case", "Ben/Mouse",
+                        "Cid/HDD 1TB", "Cid/HDD 8TB", "?/Ghost"]
+  assert select(Customer).rightJoin(Sale, id == customer_id).count == 6
+  assert select(Customer).rightJoin(Sale, id == customer_id).all.len == 6
+  # a filter on the left side does not drop right rows: they come back as `none`
+  var zugRows: seq[string]
+  for (c, s) in select(Customer).where(city == "Zug").rightJoin(Sale, id == customer_id):
+    zugRows.add (if c.isSome: c.get().name else: "?") & "/" & s.item
+  assert zugRows.len == 6 and zugRows.count("Ben/Mouse") == 1
+
+  # FULL JOIN: both sides, with `none` where nothing matches
+  var fullRows: seq[string]
+  for (c, s) in select(Customer).fullJoin(Sale, id == customer_id):
+    fullRows.add (if c.isSome: c.get().name else: "?") & "/" &
+                 (if s.isSome: s.get().item else: "-")
+  assert fullRows == @["Ann/Laptop", "Ann/Case", "Ben/Mouse", "Cid/HDD 1TB",
+                       "Cid/HDD 8TB", "Dee/-", "?/Ghost"]
+  assert select(Customer).fullJoin(Sale, id == customer_id).count == 7
+  assert select(Customer).fullJoin(Sale, id == customer_id).all.len == 7
+  # a left filter keeps the right rows (they become `none` on the left)
+  assert select(Customer).where(city == "Zug")
+           .fullJoin(Sale, id == customer_id).count == 6
 
   # a nested path (qualified, since both types have a `city` field)
   setupEmployees()

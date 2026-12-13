@@ -20,6 +20,7 @@ export dsl
 export ydbser
 export ydbsql
 export dbstats
+export options          # `Option` results of queries (`first`, `leftJoin`)
 
 
 template getOption*(option: Option): string =

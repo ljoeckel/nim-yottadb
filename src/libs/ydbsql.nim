@@ -26,6 +26,10 @@
 ## .. code-block:: nim
 ##   for (u, o) in select(User).join(Order, id == user_id):
 ##     echo u.name, " buys ", o.item
+##
+## `leftJoin`, `rightJoin` and `fullJoin` are the outer joins: they keep every
+## row of one side (both sides for `fullJoin`) and yield `(left, Option[right])`,
+## `(Option[left], right)` resp. `(Option[left], Option[right])`.
 
 import std/[algorithm, macros, options, sets, strutils, tables]
 
@@ -764,31 +768,140 @@ type
     leftKey*: JoinKey[L]  ## canonical text of `leftField`, as the index keeps it
     rightKey*: JoinKey[R]
 
+  LeftJoin*[L, R] = object
+    ## A left outer join, the result of `leftJoin`: every left row paired with
+    ## each of its matches and with `none` when it has none.
+    ##
+    ## .. code-block:: nim
+    ##   for (u, o) in select(User).leftJoin(Order, id == user_id):
+    ##     if o.isSome: echo u.name, " buys ", o.get().item
+    ##     else: echo u.name, " has no orders"
+    join*: Join[L, R]
+
+  RightJoin*[L, R] = object
+    ## A right outer join, the result of `rightJoin`: every right row paired
+    ## with each of its matches and with `none` when no left row matches.
+    ##
+    ## .. code-block:: nim
+    ##   for (u, o) in select(User).rightJoin(Order, id == user_id):
+    ##     if u.isSome: echo u.get().name, " buys ", o.item
+    ##     else: echo "unknown customer buys ", o.item
+    join*: Join[L, R]
+
+  FullJoin*[L, R] = object
+    ## A full outer join, the result of `fullJoin`: every pair that matches,
+    ## plus every left row and every right row that found no match.
+    ##
+    ## .. code-block:: nim
+    ##   for (u, o) in select(User).fullJoin(Order, id == user_id):
+    ##     if u.isSome and o.isSome: echo u.get().name, " buys ", o.get().item
+    ##     elif u.isSome: echo u.get().name, " has no orders"
+    ##     else: echo "unknown customer buys ", o.get().item
+    join*: Join[L, R]
+
+proc sortRows[T](rows: var seq[T], specs: seq[OrderBy[T]]) =
+  ## Sorts `rows` by the order keys of a query (`records` only returns index
+  ## order, so a join sorts the matches itself).
+  if specs.len == 0 or rows.len < 2: return
+  rows.sort(proc (a, b: T): int =
+    for ob in specs:
+      result = ob.cmp(a, b)
+      if result != 0: return)
+
+iterator matchesOf[L: object, R: object](j: Join[L, R], leftRow: L): R =
+  ## The right rows that belong to one left row.
+  let key = j.leftKey(leftRow)
+  # ask the right side for `rightField == key`: this is an index lookup when the
+  # field has an index and a filtered scan otherwise
+  var q = j.right
+  q.limitV = NoLimit
+  q.offsetV = 0
+  q.order.setLen(0)                # applied per left row, see below
+  q.groups.add WhereGroup[R](alternatives: @[@[
+    Condition[R](field: j.rightField, op: coEq, value: key,
+                 test: proc (rightRow: R): bool =
+                   j.rightKey(rightRow) == key)]])
+  var found: seq[R]
+  for (_, rightRow) in q.records:
+    found.add rightRow
+  sortRows(found, j.right.order)
+  for rightRow in found:
+    yield rightRow
+
 iterator items*[L: object, R: object](j: Join[L, R]): (L, R) =
   ## Every matching `(left, right)` pair, left row major.
   for (_, leftRow) in j.left.records:
-    let key = j.leftKey(leftRow)
-    # ask the right side for `rightField == key`: this is an index lookup when
-    # the field has an index and a filtered scan otherwise
-    var q = j.right
-    q.limitV = NoLimit
-    q.offsetV = 0
-    q.order.setLen(0)              # applied per left row, see below
-    q.groups.add WhereGroup[R](alternatives: @[@[
-      Condition[R](field: j.rightField, op: coEq, value: key,
-                   test: proc (rightRow: R): bool =
-                     j.rightKey(rightRow) == key)]])
-    var found: seq[R]
-    for (_, rightRow) in q.records:
-      found.add rightRow
-    if j.right.order.len > 0:
-      let specs = j.right.order          # capture for the closure
-      found.sort(proc (a, b: R): int =
-        for ob in specs:
-          result = ob.cmp(a, b)
-          if result != 0: return)
+    for rightRow in j.matchesOf(leftRow):
+      yield (leftRow, rightRow)
+
+iterator items*[L: object, R: object](j: LeftJoin[L, R]): (L, Option[R]) =
+  ## Every left row with one of its matches - or with `none` when it has none.
+  for (_, leftRow) in j.join.left.records:
+    var found: seq[Option[R]]
+    for rightRow in j.join.matchesOf(leftRow):
+      found.add some(rightRow)
+    if found.len == 0:
+      found.add default(Option[R])
     for rightRow in found:
       yield (leftRow, rightRow)
+
+iterator items*[L: object, R: object](j: RightJoin[L, R]): (Option[L], R) =
+  ## Every right row with one of its matches - or with `none` when no left row
+  ## matches.
+  # the left matches are collected per join key first, so the left side is
+  # traversed once instead of once per right row
+  var buckets: Table[string, seq[L]]
+  for (_, leftRow) in j.join.left.records:
+    buckets.mgetOrPut(j.join.leftKey(leftRow), @[]).add leftRow
+  var rights: seq[R]
+  for (_, rightRow) in j.join.right.records:
+    rights.add rightRow
+  sortRows(rights, j.join.right.order)
+  for rightRow in rights:
+    var found: seq[Option[L]]
+    let key = j.join.rightKey(rightRow)
+    if buckets.hasKey(key):
+      var lefts = buckets[key]
+      sortRows(lefts, j.join.left.order)
+      for leftRow in lefts:
+        found.add some(leftRow)
+    if found.len == 0:
+      found.add default(Option[L])
+    for leftRow in found:
+      yield (leftRow, rightRow)
+
+iterator fullRows[L: object, R: object](j: FullJoin[L, R]):
+    (Option[L], Option[R]) =
+  ## The rows of a full join: the left side first (with its matches or with
+  ## `none`), then the right rows no left row matched.
+  var leftKeys: HashSet[string]
+  var extras: seq[R]
+  for (_, leftRow) in j.join.left.records:
+    let key = j.join.leftKey(leftRow)
+    leftKeys.incl key
+    var found: seq[R]
+    for rightRow in j.join.matchesOf(leftRow):
+      found.add rightRow
+    sortRows(found, j.join.right.order)
+    if found.len == 0:
+      yield (some(leftRow), default(Option[R]))
+    else:
+      for rightRow in found:
+        yield (some(leftRow), some(rightRow))
+  for (_, rightRow) in j.join.right.records:
+    if not leftKeys.contains(j.join.rightKey(rightRow)):
+      extras.add rightRow
+  sortRows(extras, j.join.right.order)
+  for rightRow in extras:
+    yield (default(Option[L]), some(rightRow))
+
+iterator items*[L: object, R: object](j: FullJoin[L, R]):
+    (Option[L], Option[R]) =
+  ## Every matched pair as `(some(left), some(right))`, every left row without a
+  ## match as `(some(left), none)` and every right row without a match as
+  ## `(none, some(right))`.
+  for row in j.fullRows:
+    yield row
 
 proc all*[L: object, R: object](j: Join[L, R]): seq[(L, R)] =
   ## Every matching pair as `(left, right)`.
@@ -805,6 +918,56 @@ proc first*[L: object, R: object](j: Join[L, R]): Option[(L, R)] =
   for pair in j.items:
     return some(pair)
   default(Option[(L, R)])
+
+proc all*[L: object, R: object](j: LeftJoin[L, R]): seq[(L, Option[R])] =
+  ## Every row of the left join as `(left, some(right))` or `(left, none)`.
+  for pair in j.items:
+    result.add pair
+
+proc count*[L: object, R: object](j: LeftJoin[L, R]): int =
+  ## The number of result rows - a left row without a match counts once.
+  for pair in j.items:
+    inc result
+
+proc first*[L: object, R: object](j: LeftJoin[L, R]): Option[(L, Option[R])] =
+  ## The first row of the left join, `none` when the left side is empty.
+  for pair in j.items:
+    return some(pair)
+  default(Option[(L, Option[R])])
+
+proc all*[L: object, R: object](j: RightJoin[L, R]): seq[(Option[L], R)] =
+  ## Every row of the right join as `(some(left), right)` or `(none, right)`.
+  for pair in j.items:
+    result.add pair
+
+proc count*[L: object, R: object](j: RightJoin[L, R]): int =
+  ## The number of result rows - a right row without a match counts once.
+  for pair in j.items:
+    inc result
+
+proc first*[L: object, R: object](j: RightJoin[L, R]): Option[(Option[L], R)] =
+  ## The first row of the right join, `none` when the right side is empty.
+  for pair in j.items:
+    return some(pair)
+  default(Option[(Option[L], R)])
+
+proc all*[L: object, R: object](j: FullJoin[L, R]):
+    seq[(Option[L], Option[R])] =
+  ## Every row of the full join.
+  for pair in j.items:
+    result.add pair
+
+proc count*[L: object, R: object](j: FullJoin[L, R]): int =
+  ## The number of result rows - an unmatched row of either side counts once.
+  for pair in j.items:
+    inc result
+
+proc first*[L: object, R: object](j: FullJoin[L, R]):
+    Option[(Option[L], Option[R])] =
+  ## The first row of the full join, `none` when both sides are empty.
+  for pair in j.items:
+    return some(pair)
+  default(Option[(Option[L], Option[R])])
 
 # ---- compile time side of `join` ---------------------------------------
 
@@ -866,15 +1029,12 @@ proc joinKeyLambda(T: NimNode, path: string): NimNode =
            newStmtList(newCall(bindSym"indexValueOf",
                                accessChain(ident"row", path))))
 
-macro join*(s: typed, inner: typed, on: untyped): untyped =
-  ## Joins two tables on one field each:
-  ##
-  ## .. code-block:: nim
-  ##   for (u, o) in select(User).join(Order, id == user_id):
-  ##     echo u.name, " buys ", o.item
-  ##
-  ##   for (u, o) in join(User, select(Order).where(item like "HDD%"), on = id == user_id):
-  ##     echo u.name, " buys ", o.item
+type
+  JoinKind = enum
+    jkInner, jkLeft, jkRight, jkFull
+
+proc buildJoin(s, inner, on: NimNode, kind: JoinKind): NimNode =
+  ## The AST of a `join`, `leftJoin`, `rightJoin` or `fullJoin`.
   ##
   ## Either side may be a type (the whole table) or a `select` query, which
   ## carries filters, ordering and paging. The condition names one field of the
@@ -911,13 +1071,90 @@ macro join*(s: typed, inner: typed, on: untyped): untyped =
   let rightKey = joinKeyLambda(rightArg, rightField)
   let leftExpr = if isSelectQuery(s): s else: newCall(ident"select", s)
   let rightExpr = if isSelectQuery(inner): inner else: newCall(ident"select", inner)
-  result = quote do:
+  let innerJoin = quote do:
     Join[`leftArg`, `rightArg`](left: `leftExpr`,
                                 right: `rightExpr`,
                                 leftField: `leftLit`,
                                 rightField: `rightLit`,
                                 leftKey: `leftKey`,
                                 rightKey: `rightKey`)
+  case kind
+  of jkInner:
+    result = innerJoin
+  of jkLeft:
+    result = quote do:
+      LeftJoin[`leftArg`, `rightArg`](join: `innerJoin`)
+  of jkRight:
+    result = quote do:
+      RightJoin[`leftArg`, `rightArg`](join: `innerJoin`)
+  of jkFull:
+    result = quote do:
+      FullJoin[`leftArg`, `rightArg`](join: `innerJoin`)
+
+macro join*(s: typed, inner: typed, on: untyped): untyped =
+  ## Joins two tables on one field each and yields only the pairs that match
+  ## (the SQL `INNER JOIN`):
+  ##
+  ## .. code-block:: nim
+  ##   for (u, o) in select(User).join(Order, id == user_id):
+  ##     echo u.name, " buys ", o.item
+  ##
+  ##   for (u, o) in join(User, select(Order).where(item like "HDD%"), on = id == user_id):
+  ##     echo u.name, " buys ", o.item
+  ##
+  ## Either side may be a type (the whole table) or a `select` query, which
+  ## carries filters, ordering and paging. The condition names one field of the
+  ## left row and one field of the right row - in either order; when the names
+  ## are ambiguous they can be qualified with the type name
+  ## (`User.id == Order.user_id`). Nested paths (`home.city`) work as long as
+  ## the outermost name is unique. See `leftJoin` for the outer join.
+  buildJoin(s, inner, on, jkInner)
+
+macro leftJoin*(s: typed, inner: typed, on: untyped): untyped =
+  ## Joins two tables and keeps *every* left row (the SQL `LEFT JOIN`): a left
+  ## row without a match is yielded once with `none`.
+  ##
+  ## .. code-block:: nim
+  ##   for (u, o) in select(User).leftJoin(Order, id == user_id):
+  ##     if o.isSome: echo u.name, " buys ", o.get().item
+  ##     else: echo u.name, " has no orders"
+  ##
+  ## The arguments are the ones of `join`; the result is `(left, Option[right])`
+  ## and `all`, `count` and `first` are available as for a query.
+  buildJoin(s, inner, on, jkLeft)
+
+macro rightJoin*(s: typed, inner: typed, on: untyped): untyped =
+  ## Joins two tables and keeps *every* right row (the SQL `RIGHT JOIN`): a right
+  ## row without a match is yielded once with `none` on the left.
+  ##
+  ## .. code-block:: nim
+  ##   for (u, o) in select(User).rightJoin(Order, id == user_id):
+  ##     if u.isSome: echo u.get().name, " buys ", o.item
+  ##     else: echo "unknown customer buys ", o.item
+  ##
+  ## The arguments are the ones of `join`; the result is
+  ## `(Option[left], right)`. The left side is read once into a key -> rows
+  ## table, so a right join costs one pass over each side.
+  buildJoin(s, inner, on, jkRight)
+
+macro fullJoin*(s: typed, inner: typed, on: untyped): untyped =
+  ## Joins two tables and keeps the rows of *both* sides (the SQL
+  ## `FULL OUTER JOIN`): every match comes back as
+  ## `(some(left), some(right))`, a left row without a match as
+  ## `(some(left), none)` and a right row without a match as
+  ## `(none, some(right))`.
+  ##
+  ## .. code-block:: nim
+  ##   for (u, o) in select(User).fullJoin(Order, id == user_id):
+  ##     if u.isSome and o.isSome: echo u.get().name, " buys ", o.get().item
+  ##     elif u.isSome: echo u.get().name, " has no orders"
+  ##     else: echo "unknown customer buys ", o.get().item
+  ##
+  ## The arguments are the ones of `join`. The left side is traversed once, the
+  ## right side once more to find the rows no left row matched, so a full join
+  ## costs one index lookup (or scan) per left row plus one pass over the right
+  ## side.
+  buildJoin(s, inner, on, jkFull)
 
 #-----------------------------
 # Grouping / aggregation

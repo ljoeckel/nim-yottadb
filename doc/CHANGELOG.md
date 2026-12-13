@@ -68,6 +68,18 @@
     or a `select` query; the lookup of the right rows is an index hit when the
     right join field has an `{.INDEX.}` pragma. `all`, `count` and `first` work
     on a join as on a query.
+  - left joins: `for (u, o) in select(User).leftJoin(Order, id == customerId)`
+    keeps every left row and yields `(left, Option[right])`, so a row without a
+    match comes back as `none` (the SQL
+    `LEFT JOIN ... ON user.id = order.customerId`).
+  - right joins: `select(User).rightJoin(Order, id == customerId)` keeps every
+    right row and yields `(Option[left], right)`; the left side is read once
+    into a key -> rows table, so it costs one pass over each side (the SQL
+    `RIGHT JOIN ... ON user.id = order.customerId`).
+  - full joins: `select(User).fullJoin(Order, id == customerId)` keeps both
+    sides and yields `(Option[left], Option[right])` - matches, left rows
+    without a match and right rows without a match (the SQL
+    `FULL OUTER JOIN ... ON user.id = order.customerId`).
   - nested field paths: `where(home.city == "Gata de Gorgos")`,
     `orderBy(home.zip)` and `WHERE home.city = 'Zug'` in the text form. Paths
     are type checked and combined freely with top level fields; a nested path

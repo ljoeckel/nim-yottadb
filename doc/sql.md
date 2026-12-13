@@ -210,11 +210,50 @@ in either order. When a name exists in both types, qualify it with the type
 name (`User.id == Order.customerId`); nested paths work as usual
 (`Employee.home.city == Customer.city`).
 
+`join` is the SQL `INNER JOIN`: only rows that find a match appear. For the
+`LEFT JOIN` use `leftJoin` - every left row is kept, and a row without a match
+comes back as `none`:
+
+```nim
+for (u, o) in select(User).leftJoin(Order, id == customerId):
+  if o.isSome: echo u.name, " buys ", o.get().item
+  else: echo u.name, " has no orders"
+```
+
+`rightJoin` is the mirror image: every *right* row is kept, so the result is
+`(Option[left], right)` and a right row without a match comes back as `none` on
+the left:
+
+```nim
+for (u, o) in select(User).rightJoin(Order, id == customerId):
+  if u.isSome: echo u.get().name, " buys ", o.item
+  else: echo "unknown customer buys ", o.item
+```
+
+`fullJoin` keeps both sides: a match is `(some(left), some(right))`, a left row
+without a match is `(some(left), none)` and a right row without a match is
+`(none, some(right))`:
+
+```nim
+for (u, o) in select(User).fullJoin(Order, id == customerId):
+  if u.isSome and o.isSome: echo u.get().name, " buys ", o.get().item
+  elif u.isSome: echo u.get().name, " has no orders"
+  else: echo "unknown customer buys ", o.get().item
+```
+
+All four spellings take the same arguments and the same left/right `select`
+queries, so `select(User).where(city == "Bern").leftJoin(...)` works too. A
+filter on the sliced side does not drop the preserved rows - they simply come
+back with `none`.
+
 Getting the result:
 
 ```nim
 j.all        # seq[(left, right)]
-j.count      # int
+             #   left join:  seq[(left, Option[right])]
+             #   right join: seq[(Option[left], right)]
+             #   full join:  seq[(Option[left], Option[right])]
+j.count      # int (a preserved row without a match counts 1)
 j.first      # Option[(left, right)]
 for (l, r) in j: ...
 ```
