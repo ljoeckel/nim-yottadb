@@ -136,11 +136,11 @@ if isMainModule:
     # sum(population) = for country
     for country in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
         # sum(population) = for admin_name
-        for r in select(City, keyDepth = 2).where(iso3 == country.iso3).groupBy(iso3, admin_name, sum(population)):
+        for r in select(City, keyDepth = 2).where(iso3 == country.iso3).groupBy(iso3, admin_name, city, sum(population)):
             echo r
         echo country
 
-    for r in select(City, keyDepth = 2).groupBy(iso3, admin_name, n = count()):
-        echo r.iso3," ", r.admin_name," n=", r.n
+    for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population), cities = count()):
+        echo r.iso3," ", r.admin_name, ", #of cities:", r.cities, " population:", r.population
 
 
