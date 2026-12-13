@@ -62,6 +62,12 @@
   - index aware: `==`/`startsWith` on an `{.INDEX.}` field are answered from
     the index, `orderBy` on an indexed field walks the index in order (so
     `limit` stops early), everything else is a filtered scan;
+  - joins: `for (u, o) in select(User).join(Order, id == customerId)` pairs
+    the rows of two tables on one field each (the SQL
+    `INNER JOIN ... ON user.id = order.customerId`). Either side may be a type
+    or a `select` query; the lookup of the right rows is an index hit when the
+    right join field has an `{.INDEX.}` pragma. `all`, `count` and `first` work
+    on a join as on a query.
   - nested field paths: `where(home.city == "Gata de Gorgos")`,
     `orderBy(home.zip)` and `WHERE home.city = 'Zug'` in the text form. Paths
     are type checked and combined freely with top level fields; a nested path

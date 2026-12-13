@@ -3,7 +3,7 @@ type
     User = object
         id: int
         name: string
-        city:
+        city: string
 
     Order = object
         order_id: int
@@ -14,3 +14,35 @@ proc newUser(id: int, name: string, city: string): User =
     User(id: id, name: name, city: city)
 proc newOrder(order_id: int, user_id: int, item: string): Order =
     Order(order_id: order_id, user_id: user_id, item: item)
+
+saveObject(1, newUser(1, "Lothar Joeckel", "Hamburg"))
+saveObject(2, newUser(2, "Sebastian Hoffmann", "Berlin"))
+saveObject(3, newUser(3, "Hans Müller", "Berlin"))
+saveObject(4, newUser(4, "Dietmar Schönberg", "Hamburg"))
+
+saveObject(1, newOrder(1, 1, "Laptop"))
+saveObject(2, newOrder(2, 1, "Laptop Case"))
+saveObject(3, newOrder(3, 2, "Genius Mouse"))
+saveObject(4, newOrder(4, 3, "HDD 1TB"))
+saveObject(5, newOrder(5, 3, "HDD 8TB"))
+saveObject(6, newOrder(6, 4, "HDD 1TB"))
+
+for user in select(User):
+    echo user
+echo "--"
+for order in select(Order):
+    echo order
+
+#SELECT user.name, order.item FROM user INNER JOIN order ON user.id = order.user_id
+echo "-- inner join"
+for (user, order) in select(User).join(Order, id == user_id):
+    echo user.name, " buys ", order.item
+
+echo "-- only Berlin customers"
+for (user, order) in select(User).where(city == "Berlin").join(Order, id == user_id):
+    echo user.name, " buys ", order.item
+
+echo "-- orders per customer"
+for user in select(User):
+    echo user.name, ": ",
+         select(Order).where(user_id == user.id).count, " orders"

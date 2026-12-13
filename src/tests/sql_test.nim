@@ -340,6 +340,93 @@ proc testNestedFields() =
   Kill: ^Employee
   Kill: ^EmployeeNAME
 
+# Joins: `select(User).join(Order, id == customerId)`
+
+type
+  Customer = object
+    id: int
+    name: string
+    city: string
+  Sale = object
+    saleId: int
+    customerId {.INDEX: "saleId".}: int
+    item: string
+
+const CUSTOMERS = [(1, "Ann", "Bern"), (2, "Ben", "Zug"),
+                   (3, "Cid", "Basel"), (4, "Dee", "Bern")]
+const SALES = [(10, 1, "Laptop"), (11, 1, "Case"), (12, 2, "Mouse"),
+               (13, 3, "HDD 1TB"), (14, 3, "HDD 8TB")]
+
+proc setupJoin() =
+  Kill: ^Customer
+  Kill: ^Sale
+  Kill: ^SaleCUSTOMERID
+  for c in CUSTOMERS:
+    saveObject(c[0], Customer(id: c[0], name: c[1], city: c[2]))
+  for s in SALES:
+    saveObject(s[0], Sale(saleId: s[0], customerId: s[1], item: s[2]))
+
+proc testJoin() =
+  setupJoin()
+  # SELECT customer.name, sale.item FROM customer
+  #   INNER JOIN sale ON customer.id = sale.customerId
+  var pairs: seq[string]
+  for (c, s) in select(Customer).join(Sale, id == customerId):
+    pairs.add c.name & "/" & s.item
+  assert pairs == @["Ann/Laptop", "Ann/Case", "Ben/Mouse",
+                    "Cid/HDD 1TB", "Cid/HDD 8TB"]   # Dee has no sale
+
+  # the condition may be written in either order, optionally qualified
+  pairs = @[]
+  for (c, s) in select(Customer).join(Sale, customerId == id):
+    pairs.add c.name & "/" & s.item
+  assert pairs.len == 5
+  pairs = @[]
+  for (c, s) in select(Customer).join(Sale, Customer.id == Sale.customerId):
+    pairs.add c.name & "/" & s.item
+  assert pairs.len == 5
+
+  # filters on either side
+  pairs = @[]
+  for (c, s) in select(Customer).where(city == "Bern").join(Sale, id == customerId):
+    pairs.add c.name & "/" & s.item
+  assert pairs == @["Ann/Laptop", "Ann/Case"]
+  pairs = @[]
+  for (c, s) in join(Customer, select(Sale).where(item like "HDD%"), id == customerId):
+    pairs.add c.name & "/" & s.item
+  assert pairs == @["Cid/HDD 1TB", "Cid/HDD 8TB"]
+
+  # the right side's order applies per left row
+  pairs = @[]
+  for (c, s) in join(Customer, select(Sale).orderByDesc(item), id == customerId):
+    pairs.add c.name & "/" & s.item
+  assert pairs == @["Ann/Laptop", "Ann/Case", "Ben/Mouse",
+                    "Cid/HDD 8TB", "Cid/HDD 1TB"]
+
+  # result helpers
+  assert select(Customer).join(Sale, id == customerId).count == 5
+  assert select(Customer).join(Sale, id == customerId).all.len == 5
+  let one = select(Customer).join(Sale, id == customerId).first
+  assert one.isSome and one.get()[0].name == "Ann" and one.get()[1].item == "Laptop"
+
+  # the right join field has no index here -> one filtered scan per left row
+  pairs = @[]
+  for (s, c) in select(Sale).join(Customer, customerId == id):
+    pairs.add c.name & "/" & s.item
+  assert pairs.len == 5 and pairs[0] == "Ann/Laptop"
+
+  # a nested path (qualified, since both types have a `city` field)
+  setupEmployees()
+  pairs = @[]
+  for (e, c) in select(Employee).join(Customer, Employee.home.city == Customer.city):
+    pairs.add e.name & "/" & c.name
+  assert pairs == @["Ann/Ann", "Ann/Dee", "Ben/Ben", "Cid/Cid"]
+  Kill: ^Employee
+  Kill: ^EmployeeNAME
+  Kill: ^Customer
+  Kill: ^Sale
+  Kill: ^SaleCUSTOMERID
+
 when isMainModule:
   suite "SQL query layer":
     test "scan": testScan()
@@ -354,3 +441,4 @@ when isMainModule:
     test "text form": testTextForm()
     test "multi subscript records": testMultiSubscriptRecords()
     test "nested field paths": testNestedFields()
+    test "join": testJoin()

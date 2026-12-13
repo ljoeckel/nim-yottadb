@@ -179,6 +179,59 @@ for r in rows[0 .. 4]: echo r.iso3, " ", r.total
 
 There is no `having` and no `ORDER BY <aggregate>`; sort the result.
 
+## Joins
+
+Two tables are joined on one field each:
+
+```nim
+for (u, o) in select(User).join(Order, id == customerId):
+  echo u.name, " buys ", o.item
+```
+
+This is the equivalent of
+
+```sql
+SELECT user.name, order.item
+  FROM user INNER JOIN order ON user.id = order.customerId
+```
+
+Both arguments may be a type (`User`, the whole table) or a `select` query,
+which brings its own filters, ordering and paging:
+
+```nim
+select(User).join(Order, id == customerId)                    # type + type
+select(User).where(city == "Bern").join(Order, id == customerId)
+join(User, select(Order).where(item like "HDD%"), id == customerId)
+join(User, Order, on = id == customerId)                      # SQL habit
+```
+
+The condition names one field of the left row and one field of the right row,
+in either order. When a name exists in both types, qualify it with the type
+name (`User.id == Order.customerId`); nested paths work as usual
+(`Employee.home.city == Customer.city`).
+
+Getting the result:
+
+```nim
+j.all        # seq[(left, right)]
+j.count      # int
+j.first      # Option[(left, right)]
+for (l, r) in j: ...
+```
+
+How it runs: the left side is traversed as usual (`where`, `orderBy`,
+`limit`, `offset` of the left query apply to the left rows), and for every left
+row the right side is asked for the rows whose join field matches. That lookup
+is an index hit when the right join field has an `{.INDEX.}` pragma and a
+filtered scan of the right table otherwise, so index the right side of a join
+when the tables are large. Filters of the right query restrict the matches, its
+`orderBy` sorts the matches of each left row, and its `limit`/`offset` are
+ignored.
+
+The keys are compared as the canonical text that the index stores
+(`indexValueOf`), so an `int` field and a `string` field can be joined when their
+texts are equal.
+
 ## The text form
 
 ```nim
@@ -256,6 +309,11 @@ discard select(Person).where(city == "Zug").deleteAll
 
 - Nested paths (`home.city`) work in `where`/`orderBy`, but are never
   index-served, and `groupBy` accepts top level fields only.
+- A join takes exactly one equality condition (no `AND`/`OR` in `ON`, no outer
+  joins) and joins two tables, not a chain of them. Joins cannot be combined
+  with `groupBy`.
+- The index of a field is `^<Table><FIELD>`, so only alphanumeric field names
+  can be indexed (YottaDB rejects `^OrderUSER_ID`).
 - No joins and no projections. A query uses one index group; an
   `or` chain is only index-served when every alternative is indexable.
 - `endswith`/`%x` has no index support (full scan), and `like`/`startsWith`

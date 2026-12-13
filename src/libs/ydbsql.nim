@@ -19,8 +19,13 @@
 ##     echo city
 ##
 ## Supported predicates: `==`, `!=`, `<`, `<=`, `>`, `>=`, `startsWith`,
-## `contains` and their conjunction with `and`. Disjunctions and joins are not
-## supported.
+## `contains`, `endsWith`, `like`, combined with `and`/`or` and parentheses.
+## Field names may be nested (`home.city`); two tables can be joined on one
+## field each:
+##
+## .. code-block:: nim
+##   for (u, o) in select(User).join(Order, id == user_id):
+##     echo u.name, " buys ", o.item
 
 import std/[algorithm, macros, options, sets, strutils, tables]
 
@@ -624,23 +629,51 @@ iterator records*[T: object](s: Select[T]): (seq[string], T) =
       orderPos = i
       break
 
+  iterator candidates(): seq[string] =
+    ## The record keys the query has to look at.
+    ##
+    ## This is a separate iterator so that `records` itself has a *single*
+    ## `yield`: an inline iterator with several yield sites is inlined into the
+    ## loop body of its caller more than once, which breaks closures that the
+    ## caller creates in that body (Nim 2.4).
+    if orderPos >= 0:
+      let ob = s.order[orderPos]
+      var seen: HashSet[string]
+      for (_, subs) in indexAll[T](ob.field, s.globalName, ob.descending):
+        # a seq field has one entry per value: keep the first (= lowest) one
+        if not seen.containsOrIncl(signature(subs)):
+          yield subs
+    else:
+      let plan = indexPlan(s, indexed)
+      if plan >= 0:
+        # every alternative of this group starts from an index hit, so the
+        # union of the hits is a superset of the matching records
+        var seen: HashSet[string]
+        for alt in s.groups[plan].alternatives:
+          let c = alt[indexCondition(alt, indexed)]
+          if c.op == coEq:
+            for subs in indexRecords[T](c.field, c.value, s.globalName):
+              if not seen.containsOrIncl(signature(subs)):
+                yield subs
+          else:
+            for subs in indexRecordsPrefix[T](c.field, c.value, s.globalName):
+              if not seen.containsOrIncl(signature(subs)):
+                yield subs
+      else:
+        for key in recordKeys(s.globalName, s.prefix, s.keyDepth):
+          yield key
+
   var skip = s.offsetV
   var emitted = 0
-
-  template inPrefix(subs: seq[string]): bool =
-    ## Index hits have to honour the scan prefix as well.
-    block:
-      var ok = true
-      for i in 0 ..< s.prefix.len:
-        if i >= subs.len or subs[i] != s.prefix[i]:
-          ok = false
-          break
-      ok
-
-  template visit(subs: seq[string]) =
-    block:
-      let row = (if inPrefix(subs): tryLoadObject[T](subs, s.globalName)
-                 else: none(T))
+  for subs in candidates():
+    # index hits have to honour the scan prefix as well
+    var inPrefix = true
+    for i in 0 ..< s.prefix.len:
+      if i >= subs.len or subs[i] != s.prefix[i]:
+        inPrefix = false
+        break
+    if inPrefix:
+      let row = tryLoadObject[T](subs, s.globalName)
       if row.isSome:
         var ok = true
         for g in s.groups:
@@ -653,41 +686,8 @@ iterator records*[T: object](s: Select[T]): (seq[string], T) =
           else:
             yield (subs, row.get())
             inc emitted
-
-  template allDone: bool =
-    s.limitV >= 0 and emitted >= s.limitV
-
-  block search:
-    if orderPos >= 0:
-      let ob = s.order[orderPos]
-      var seen: HashSet[string]
-      for (_, subs) in indexAll[T](ob.field, s.globalName, ob.descending):
-        # a seq field has one entry per value: keep the first (= lowest) one
-        if not seen.containsOrIncl(signature(subs)):
-          visit(subs)
-        if allDone: break search
-    else:
-      let plan = indexPlan(s, indexed)
-      if plan >= 0:
-        # every alternative of this group starts from an index hit, so the
-        # union of the hits is a superset of the matching records
-        var seen: HashSet[string]
-        for alt in s.groups[plan].alternatives:
-          let c = alt[indexCondition(alt, indexed)]
-          if c.op == coEq:
-            for subs in indexRecords[T](c.field, c.value, s.globalName):
-              if not seen.containsOrIncl(signature(subs)):
-                visit(subs)
-              if allDone: break search
-          else:
-            for subs in indexRecordsPrefix[T](c.field, c.value, s.globalName):
-              if not seen.containsOrIncl(signature(subs)):
-                visit(subs)
-              if allDone: break search
-      else:
-        for key in recordKeys(s.globalName, s.prefix, s.keyDepth):
-          visit(key)
-          if allDone: break search
+            if s.limitV >= 0 and emitted >= s.limitV:
+              break
 
 #-----------------------------
 # Result
@@ -732,6 +732,192 @@ proc deleteAll*[T: object](s: Select[T]): int =
   for (key, _) in s.records:
     deleteObject[T](key, s.globalName)
     inc result
+
+#-----------------------------
+# Joins
+#-----------------------------
+
+type
+  JoinKey*[T] = proc (row: T): string {.closure.}
+
+  Join*[L, R] = object
+    ## Two tables related by one field each:
+    ##
+    ## .. code-block:: nim
+    ##   for (u, o) in select(User).join(Order, id == user_id):
+    ##     echo u.name, " buys ", o.item
+    ##
+    ## Every left row is paired with the right rows whose join field holds the
+    ## same value. The right side is queried once per left row, so an
+    ## `{.INDEX.}` on the right join field turns the join into one index hit
+    ## per left row instead of a scan (without an index the right table is
+    ## filtered for every left row).
+    ##
+    ## `where`, `keyDepth`, `prefix`, `orderBy`, `limit` and `offset` of the
+    ## left side apply to the left rows; the right side is used as a relation,
+    ## so its `where`/`prefix` filter the matches and its `orderBy` sorts them
+    ## per left row. Its `limit`/`offset` are ignored.
+    left*: Select[L]
+    right*: Select[R]
+    leftField*: string    ## the join field of a left row, e.g. "id"
+    rightField*: string   ## the join field of a right row, e.g. "user_id"
+    leftKey*: JoinKey[L]  ## canonical text of `leftField`, as the index keeps it
+    rightKey*: JoinKey[R]
+
+iterator items*[L: object, R: object](j: Join[L, R]): (L, R) =
+  ## Every matching `(left, right)` pair, left row major.
+  for (_, leftRow) in j.left.records:
+    let key = j.leftKey(leftRow)
+    # ask the right side for `rightField == key`: this is an index lookup when
+    # the field has an index and a filtered scan otherwise
+    var q = j.right
+    q.limitV = NoLimit
+    q.offsetV = 0
+    q.order.setLen(0)              # applied per left row, see below
+    q.groups.add WhereGroup[R](alternatives: @[@[
+      Condition[R](field: j.rightField, op: coEq, value: key,
+                   test: proc (rightRow: R): bool =
+                     j.rightKey(rightRow) == key)]])
+    var found: seq[R]
+    for (_, rightRow) in q.records:
+      found.add rightRow
+    if j.right.order.len > 0:
+      let specs = j.right.order          # capture for the closure
+      found.sort(proc (a, b: R): int =
+        for ob in specs:
+          result = ob.cmp(a, b)
+          if result != 0: return)
+    for rightRow in found:
+      yield (leftRow, rightRow)
+
+proc all*[L: object, R: object](j: Join[L, R]): seq[(L, R)] =
+  ## Every matching pair as `(left, right)`.
+  for pair in j.items:
+    result.add pair
+
+proc count*[L: object, R: object](j: Join[L, R]): int =
+  ## The number of matching pairs (no result seq is built).
+  for pair in j.items:
+    inc result
+
+proc first*[L: object, R: object](j: Join[L, R]): Option[(L, R)] =
+  ## The first matching pair, `none` when the join is empty.
+  for pair in j.items:
+    return some(pair)
+  default(Option[(L, R)])
+
+# ---- compile time side of `join` ---------------------------------------
+
+proc objectFieldNames(T: NimNode): seq[string] =
+  ## The field names of an object type, evaluated at compile time.
+  var impl = T.getTypeImpl()
+  if impl.kind == nnkRefTy:
+    impl = impl[0]
+  if impl.kind != nnkObjectTy or impl[2].kind != nnkRecList:
+    return @[]
+  for field in impl[2]:
+    if field.kind == nnkIdentDefs:
+      for i in 0 ..< field.len - 2:      # the last child is the default value
+        result.add field[i].strVal
+
+proc joinSideType(n: NimNode, argName: string): NimNode =
+  ## The row type of a `select(T)` query or of a type (`T`).
+  let t = n.getTypeInst()
+  if t.kind == nnkBracketExpr and t.len == 2 and
+     t[0].strVal in ["Select", "typeDesc"]:
+    return t[1]
+  error("ydbsql: `join` expects a `select(" & argName & ")` query or a type",
+        n)
+
+proc isSelectQuery(n: NimNode): bool =
+  let t = n.getTypeInst()
+  t.kind == nnkBracketExpr and t.len == 2 and t[0].strVal == "Select"
+
+proc resolveJoinOperand(n: NimNode, leftName, rightName: string,
+                        leftFields, rightFields: seq[string]):
+    tuple[field: string, left: bool] =
+  ## Decides which side a field of the `ON` condition belongs to, and returns
+  ## the (possibly nested) field path.
+  let path = fieldPath(n)
+  if path.len == 0:
+    error("ydbsql: `join` expects `leftField == rightField`, got " &
+          n.repr, n)
+  let dot = path.find('.')
+  if dot > 0:                       # `User.id` / `Order.user_id`
+    let head = path[0 ..< dot]
+    if cmpIgnoreCase(head, leftName) == 0:
+      return (path[dot + 1 .. ^1], true)
+    if cmpIgnoreCase(head, rightName) == 0:
+      return (path[dot + 1 .. ^1], false)
+  let top = if dot > 0: path[0 ..< dot] else: path
+  let inLeft = top in leftFields
+  let inRight = top in rightFields
+  if inLeft and not inRight: return (path, true)
+  if inRight and not inLeft: return (path, false)
+  if inLeft and inRight:
+    error("ydbsql: '" & top & "' is a field of both " & leftName & " and " &
+          rightName & " - qualify it, e.g. " & leftName & "." & top, n)
+  error("ydbsql: '" & top & "' is neither a field of " & leftName & " nor of " &
+        rightName, n)
+
+proc joinKeyLambda(T: NimNode, path: string): NimNode =
+  ## AST of `proc (row: T): string` - the canonical join key of a row.
+  lambdaOf(ident"string", [newIdentDefs(ident"row", T)],
+           newStmtList(newCall(bindSym"indexValueOf",
+                               accessChain(ident"row", path))))
+
+macro join*(s: typed, inner: typed, on: untyped): untyped =
+  ## Joins two tables on one field each:
+  ##
+  ## .. code-block:: nim
+  ##   for (u, o) in select(User).join(Order, id == user_id):
+  ##     echo u.name, " buys ", o.item
+  ##
+  ##   for (u, o) in join(User, select(Order).where(item like "HDD%"), on = id == user_id):
+  ##     echo u.name, " buys ", o.item
+  ##
+  ## Either side may be a type (the whole table) or a `select` query, which
+  ## carries filters, ordering and paging. The condition names one field of the
+  ## left row and one field of the right row - in either order; when the names
+  ## are ambiguous they can be qualified with the type name
+  ## (`User.id == Order.user_id`). Nested paths (`home.city`) work as long as
+  ## the outermost name is unique.
+  let leftArg = joinSideType(s, "left")
+  let rightArg = joinSideType(inner, "right")
+  let leftName = leftArg.strVal
+  let rightName = rightArg.strVal
+
+  if on.kind != nnkInfix or on[0].strVal notin ["==", "="]:
+    error("ydbsql: `join` expects a condition `leftField == rightField`", on)
+
+  let leftFields = objectFieldNames(leftArg)
+  let rightFields = objectFieldNames(rightArg)
+  if leftFields.len == 0 or rightFields.len == 0:
+    error("ydbsql: `join` works on object types", on)
+
+  let (aField, aLeft) = resolveJoinOperand(on[1], leftName, rightName,
+                                           leftFields, rightFields)
+  let (bField, bLeft) = resolveJoinOperand(on[2], leftName, rightName,
+                                           leftFields, rightFields)
+  if aLeft == bLeft:
+    error("ydbsql: a join needs one field of " & leftName & " and one field of " &
+          rightName, on)
+  let leftField = if aLeft: aField else: bField
+  let rightField = if aLeft: bField else: aField
+
+  let leftLit = newLit(leftField)
+  let rightLit = newLit(rightField)
+  let leftKey = joinKeyLambda(leftArg, leftField)
+  let rightKey = joinKeyLambda(rightArg, rightField)
+  let leftExpr = if isSelectQuery(s): s else: newCall(ident"select", s)
+  let rightExpr = if isSelectQuery(inner): inner else: newCall(ident"select", inner)
+  result = quote do:
+    Join[`leftArg`, `rightArg`](left: `leftExpr`,
+                                right: `rightExpr`,
+                                leftField: `leftLit`,
+                                rightField: `rightLit`,
+                                leftKey: `leftKey`,
+                                rightKey: `rightKey`)
 
 #-----------------------------
 # Grouping / aggregation
