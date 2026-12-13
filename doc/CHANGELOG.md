@@ -62,6 +62,11 @@
   - index aware: `==`/`startsWith` on an `{.INDEX.}` field are answered from
     the index, `orderBy` on an indexed field walks the index in order (so
     `limit` stops early), everything else is a filtered scan;
+  - nested field paths: `where(home.city == "Gata de Gorgos")`,
+    `orderBy(home.zip)` and `WHERE home.city = 'Zug'` in the text form. Paths
+    are type checked and combined freely with top level fields; a nested path
+    is never index-served (only top level fields can carry an index), so it is
+    answered by a scan. `groupBy` keys stay top level.
   - `like` predicate (and `LIKE` in the text form): SQL patterns with `%`
     (any run) and `_` (one character), e.g.
     `where(city like "%heim%")`. A literal prefix (`"Heim%"`) is served by the

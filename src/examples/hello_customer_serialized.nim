@@ -30,8 +30,6 @@ type
         delivery: Address
 
 
-proc setup() =
-  Kill: ^Customer
 
 proc addCustomer(id: int) =
   var home = Address(street: "Gartenweg 1", zip: 1234, city: "Luzern")
@@ -53,18 +51,41 @@ proc addCustomer(id: int) =
     )
   saveObject(cust.id, cust)
 
-proc list() =
-    for k,v in QueryItr ^Customer.kv:
-        echo k, "=", v
+proc addCustomer2(id: int) =
+  var home = Address(street: "C/ dels Olivers 6", zip: 3260, city: "Gata de Gorgos")
+  var work = Address()
+  var delivery = Address(street: "C/ dels Xops 30", zip: 3260, city: "Gata de Gorgos")
+  var phones: seq[Phone]
+  phones.add(Phone(phoneType: Mobile, number: "+43 46 633 29 17"))
+  var profile = Profile(customerType: 1, serviceLevel: 2)
+  var cust = Customer(
+    id: id, name: "Martina Joeckel",
+    email: "Martina.joeckel@gmail.com",
+    home: home, 
+    work: work, 
+    delivery: delivery, 
+    profile: profile,
+    phones: phones
+    )
+  saveObject(cust.id, cust)
 
-proc load(id: int): Customer =
-    loadObject[Customer](id)
 
 if isMainModule:
-    setup()
+    Kill: ^Customer
 
     addCustomer(4711)
-    let customer = load(4711)
-    echo "customer=", customer
+    addCustomer2(815)
 
-    list()
+    for c in select(Customer, keyDepth = 1):
+        echo c
+
+    echo "----------"
+
+    for c in select(Customer, keyDepth = 1).where(email like "%tina%"):
+        echo c
+
+    echo "----------"
+
+    for c in select(Customer, keyDepth = 1).where(home.city == "Gata de Gorgos"):
+        echo c
+

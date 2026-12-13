@@ -281,6 +281,65 @@ proc testMultiSubscriptRecords() =
   Kill: ^City
   Kill: ^CityNAME
 
+# Nested field paths: `where(home.city == ...)`, `orderBy(home.city)`, ...
+
+type
+  Addr = object
+    city: string
+    zip: int
+  Employee = object
+    id: int
+    name {.INDEX: "id".}: string
+    home: Addr
+    work: Addr
+
+const EMPLOYEES = [
+  (1, "Ann", ("Bern", 3000), ("Zug", 6300)),
+  (2, "Ben", ("Zug", 6300), ("Bern", 3000)),
+  (3, "Cid", ("Basel", 4000), ("Basel", 4000)),
+]
+
+proc setupEmployees() =
+  Kill: ^Employee
+  Kill: ^EmployeeNAME
+  for e in EMPLOYEES:
+    saveObject(e[0], Employee(id: e[0], name: e[1],
+                              home: Addr(city: e[2][0], zip: e[2][1]),
+                              work: Addr(city: e[3][0], zip: e[3][1])))
+
+proc testNestedFields() =
+  setupEmployees()
+  # `home` and `work` are separate sub-trees; a path must not mix them up
+  assert select(Employee).where(home.city == "Zug").all.mapIt(it.name) == @["Ben"]
+  assert select(Employee).where(work.city == "Zug").all.mapIt(it.name) == @["Ann"]
+
+  # every operator works on a nested path, and nested paths are never indexed
+  assert select(Employee).where(home.city.startsWith("B")).all.mapIt(it.name).sorted ==
+         @["Ann", "Cid"]
+  assert select(Employee).where(home.city like "%as%").all.mapIt(it.name) == @["Cid"]
+  assert select(Employee).where(home.zip > 3500).all.mapIt(it.name).sorted ==
+         @["Ben", "Cid"]
+
+  # mixed with top level fields, `and` / `or`
+  assert select(Employee).where(name != "Cid" and home.city == "Bern").all.mapIt(it.name) ==
+         @["Ann"]
+  assert select(Employee).where(home.city == "Zug" or work.city == "Basel").all.mapIt(it.name).sorted ==
+         @["Ben", "Cid"]
+
+  # ordering by a nested field
+  assert select(Employee).orderBy(home.city).all.mapIt(it.home.city) ==
+         @["Basel", "Bern", "Zug"]
+  assert select(Employee).orderByDesc(home.zip).all.mapIt(it.home.zip) ==
+         @[6300, 4000, 3000]
+
+  # text form
+  assert sql(Employee, "WHERE home.city = 'Zug'").mapIt(it.name) == @["Ben"]
+  assert sql(Employee, "WHERE work.zip = 3000").mapIt(it.name) == @["Ben"]
+  assert sql(Employee, "WHERE home.zip >= 3000 ORDER BY home.city DESC").mapIt(it.home.city) ==
+         @["Zug", "Bern", "Basel"]
+  Kill: ^Employee
+  Kill: ^EmployeeNAME
+
 when isMainModule:
   suite "SQL query layer":
     test "scan": testScan()
@@ -294,3 +353,4 @@ when isMainModule:
     test "delete all": testDeleteAll()
     test "text form": testTextForm()
     test "multi subscript records": testMultiSubscriptRecords()
+    test "nested field paths": testNestedFields()

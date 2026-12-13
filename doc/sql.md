@@ -58,6 +58,18 @@ name) and `select[Person]("^People")` for an explicit global.
 Field names and value types are checked by the compiler: `where(age > "x")` and
 `where(nosuchfield == 1)` do not compile.
 
+A nested field is addressed with a dot path, exactly as in Nim:
+
+```nim
+for c in select(Customer).where(home.city == "Gata de Gorgos"):
+  echo c
+```
+
+Paths work with every predicate and with `orderBy`/`orderByDesc`, and they may
+be mixed with top level fields (`where(name != "Cid" and home.city == "Bern")`).
+Only top level fields can carry an index, so a predicate on a nested path is
+always answered by a scan.
+
 Supported predicates:
 
 | predicate              | meaning                                       | index |
@@ -242,9 +254,9 @@ discard select(Person).where(city == "Zug").deleteAll
 
 ## Limitations
 
-- Only top level fields can be used in `where`/`orderBy` (a nested object is
-  not addressable as `profile.customerType`).
-- No joins, no projections, no aggregation. A query uses one index group; an
+- Nested paths (`home.city`) work in `where`/`orderBy`, but are never
+  index-served, and `groupBy` accepts top level fields only.
+- No joins and no projections. A query uses one index group; an
   `or` chain is only index-served when every alternative is indexable.
 - `endswith`/`%x` has no index support (full scan), and `like`/`startsWith`
   only use an index for the literal prefix of the pattern (`"%heim%"` scans,

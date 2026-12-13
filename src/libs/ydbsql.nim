@@ -229,6 +229,25 @@ proc offset*[T](s: Select[T], n: int): Select[T] =
   result = s
   result.offsetV = n
 
+func fieldPath(n: NimNode): string =
+  ## The dotted path of a field expression: `city` -> "city", `home.city` ->
+  ## "home.city"; "" when `n` is not a (nested) field name.
+  if n.kind == nnkIdent:
+    return n.strVal
+  if n.kind == nnkDotExpr:
+    let left = fieldPath(n[0])
+    let right = fieldPath(n[1])
+    if left.len > 0 and right.len > 0:
+      return left & "." & right
+    return ""
+  ""
+
+func accessChain(base: NimNode, path: string): NimNode =
+  ## `base` with the dotted `path` applied: `row`, "home.city" -> `row.home.city`.
+  result = base
+  for part in path.split('.'):
+    result = newDotExpr(result, ident(part))
+
 proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode] =
   ## `field == value`, `field.startsWith(x)`, `startsWith(field, x)`, ...
   case n.kind
@@ -245,13 +264,14 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       of ">": coGt
       of ">=": coGe
       else: error("ydbsql: unsupported operator '" & n[0].strVal & "'", n)
-    if n[1].kind != nnkIdent:
+    let field = fieldPath(n[1])
+    if field.len == 0:
       error("ydbsql: the left hand side of a condition must be a field name", n[1])
-    (n[1].strVal, op, n[2])
+    (field, op, n[2])
   of nnkCall, nnkCommand:
     # `field like pattern` is parsed as a command call: `Command(field,
     # Command(like, pattern))`.
-    if n.len == 2 and n[0].kind == nnkIdent and
+    if n.len == 2 and fieldPath(n[0]).len > 0 and
        n[1].kind in {nnkCall, nnkCommand} and n[1][0].eqIdent("like"):
       if n[1].len != 2:
         error("ydbsql: `like` expects a pattern", n)
@@ -259,7 +279,7 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       if pattern.kind == nnkInfix and pattern[0].eqIdent("or"):
         error("ydbsql: `or` is not supported - use `and` or separate queries",
               pattern)
-      return (n[0].strVal, coLike, pattern)
+      return (fieldPath(n[0]), coLike, pattern)
     var opName, field, value: NimNode
     if n[0].kind == nnkDotExpr:
       (opName, field, value) = (n[0][1], n[0][0], n[1])
@@ -267,7 +287,8 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       (opName, field, value) = (n[0], n[1], n[2])
     else:
       error("ydbsql: unsupported condition", n)
-    if field.kind != nnkIdent:
+    let path = fieldPath(field)
+    if path.len == 0:
       error("ydbsql: the left hand side of a condition must be a field name", field)
     let op = case opName.strVal
       of "startsWith": coStartsWith
@@ -275,7 +296,7 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       of "endsWith": coEndsWith
       of "like": coLike
       else: error("ydbsql: unsupported operator '" & opName.strVal & "'", n)
-    (field.strVal, op, value)
+    (path, op, value)
   else:
     error("ydbsql: unsupported condition", n)
 
@@ -329,7 +350,7 @@ proc testExpression(op: CompareOp, row, value: NimNode, field: string):
   ##
   ## The comparisons go through `fieldEquals` & co, so that a `seq` field is
   ## compared element wise (matching what the index stores).
-  let access = newDotExpr(row, ident(field))
+  let access = accessChain(row, field)
   case op
   of coStartsWith: newCall(bindSym"fieldStartsWith", access, value)
   of coContains: newCall(bindSym"fieldContains", access, value)
@@ -488,12 +509,12 @@ macro where*(s: typed, conds: varargs[untyped]): untyped =
 
 proc buildOrderBy(s, field: NimNode, descending: bool): NimNode =
   let T = rowTypeOf(s)
-  if field.kind != nnkIdent:
+  let name = fieldPath(field)
+  if name.len == 0:
     error("ydbsql: `orderBy` expects a field name", field)
-  let name = field.strVal
   let (lhs, rhs) =
-    if descending: (newDotExpr(ident"b", ident(name)), newDotExpr(ident"a", ident(name)))
-    else: (newDotExpr(ident"a", ident(name)), newDotExpr(ident"b", ident(name)))
+    if descending: (accessChain(ident"b", name), accessChain(ident"a", name))
+    else: (accessChain(ident"a", name), accessChain(ident"b", name))
   let cmpFn = cmpLambda(T, newCall(ident"cmp", lhs, rhs))
   let nameLit = newLit(name)
   let descLit = newLit(descending)
@@ -783,6 +804,9 @@ macro groupBy*(s: typed, specs: varargs[untyped]): untyped =
       if name.len == 0:
         name = if kind == aggCount and field.len == 0: "count" else: field
       aggs.add AggSpec(kind: kind, field: field, alias: name)
+    elif fieldPath(n).len > 0:
+      error("ydbsql: groupBy groups by top level fields; '" & fieldPath(n) &
+            "' is nested", n)
     else:
       error("ydbsql: groupBy expects field names and aggregates", n)
 
@@ -1171,8 +1195,7 @@ macro sql*(T: typedesc, query: static string): untyped =
         if c.op == coLike: lit
         else:
           newCall(bindSym"toFieldValue",
-                  newDotExpr(newCall(ident"default", rowType),
-                             newIdentNode(c.field)),
+                  accessChain(newCall(ident"default", rowType), c.field),
                   lit)
       one.add (c.field, c.op, valueExpr)
     alts.add one
