@@ -29,9 +29,9 @@ proc newPerson(p: (int, string, string, int, seq[string])): Person =
 
 proc setup() =
   Kill: ^Person
-  Kill: ^PersonNAME
-  Kill: ^PersonCITY
-  Kill: ^PersonTAGS
+  Kill: ^%PersonNAME
+  Kill: ^%PersonCITY
+  Kill: ^%PersonTAGS
   for p in PEOPLE:
     let person = newPerson(p)
     saveObject(person.id, person)
@@ -229,9 +229,9 @@ proc testDeleteAll() =
   assert select(Person).count == 5
   assert select(Person).where(city == "Zug").count == 0
   # the index entries are gone as well
-  assert 0 == Data ^PersonNAME("Carol", "3")
-  assert 0 == Data ^PersonNAME("Dave", "4")
-  assert 1 == Data ^PersonNAME("Alice", "1")
+  assert 0 == Data ^%PersonNAME("Carol", "3")
+  assert 0 == Data ^%PersonNAME("Dave", "4")
+  assert 1 == Data ^%PersonNAME("Alice", "1")
 
   assert select(Person).where(age < 30).deleteAll == 1    # Frank
   assert select(Person).count == 4
@@ -259,7 +259,7 @@ proc testMultiSubscriptRecords() =
     population: int
 
   Kill: ^City
-  Kill: ^CityNAME
+  Kill: ^%CityNAME
   saveObject(@["CH", "Zug"], City(name: "Zug", country: "CH", population: 30000))
   saveObject(@["CH", "Bern"], City(name: "Bern", country: "CH", population: 130000))
   saveObject(@["DE", "Zug"], City(name: "Zug", country: "DE", population: 4000))
@@ -279,7 +279,7 @@ proc testMultiSubscriptRecords() =
   assert select(City, keyDepth = 2).where(name == "Zug").deleteAll == 2
   assert select(City, keyDepth = 2).count == 1
   Kill: ^City
-  Kill: ^CityNAME
+  Kill: ^%CityNAME
 
 # Nested field paths: `where(home.city == ...)`, `orderBy(home.city)`, ...
 
@@ -301,7 +301,7 @@ const EMPLOYEES = [
 
 proc setupEmployees() =
   Kill: ^Employee
-  Kill: ^EmployeeNAME
+  Kill: ^%EmployeeNAME
   for e in EMPLOYEES:
     saveObject(e[0], Employee(id: e[0], name: e[1],
                               home: Addr(city: e[2][0], zip: e[2][1]),
@@ -338,12 +338,12 @@ proc testNestedFields() =
   assert sql(Employee, "WHERE home.zip >= 3000 ORDER BY home.city DESC").mapIt(it.home.city) ==
          @["Zug", "Bern", "Basel"]
   Kill: ^Employee
-  Kill: ^EmployeeNAME
+  Kill: ^%EmployeeNAME
 
 # Joins: `select(User).join(Order, id == customer_id)`
 #
 # `Sale.customer_id` is also the check that a field name with an underscore can
-# be indexed: the index global is `^SaleCUSTOMERID` (see `indexNamePart`).
+# be indexed: the index global is `^%SaleCUSTOMERID` (see `indexNamePart`).
 
 type
   Customer = object
@@ -362,11 +362,11 @@ const SALES = [(10, 1, "Laptop"), (11, 1, "Case"), (12, 2, "Mouse"),
                (15, 99, "Ghost")]        # no customer 99
 
 proc setupJoin() =
-  assert indexGlobal[Sale]("customer_id") == "^SaleCUSTOMERID"
-  assert indexGlobal[Sale]("saleId") == "^SaleSALEID"
+  assert indexGlobal[Sale]("customer_id") == "^%SaleCUSTOMERID"
+  assert indexGlobal[Sale]("saleId") == "^%SaleSALEID"
   Kill: ^Customer
   Kill: ^Sale
-  Kill: ^SaleCUSTOMERID
+  Kill: ^%SaleCUSTOMERID
   for c in CUSTOMERS:
     saveObject(c[0], Customer(id: c[0], name: c[1], city: c[2]))
   for s in SALES:
@@ -469,10 +469,10 @@ proc testJoin() =
     pairs.add e.name & "/" & c.name
   assert pairs == @["Ann/Ann", "Ann/Dee", "Ben/Ben", "Cid/Cid"]
   Kill: ^Employee
-  Kill: ^EmployeeNAME
+  Kill: ^%EmployeeNAME
   Kill: ^Customer
   Kill: ^Sale
-  Kill: ^SaleCUSTOMERID
+  Kill: ^%SaleCUSTOMERID
 
 when isMainModule:
   suite "SQL query layer":

@@ -121,6 +121,15 @@
 
 ### Object serialization (`ydbser`)
 
+- New `{.ID.}` and `{.REF.}` pragmas. `{.ID.}` marks the primary key field of a
+  type, so `saveObject(o)` and `deleteObject(o)` derive the record key from it
+  (several `{.ID.}` fields form a composite key). A `{.REF.}` field on a
+  `seq[object]` stores only the ids of its elements
+  (`^City("C1","pois",0)="107"`) and saves the elements in the global of
+  their own type (`^POI("107", ...)`, cascade). Loading resolves the
+  references and raises `YdbError` for a missing referenced record; deleting
+  the owner never deletes the referenced records. An `{.INDEX.}` on a
+  `{.REF.}` field indexes the ids without loading them.
 - **A record is now one MUMPS tree.** Embedded objects, tuples and
   `seq[object]` elements are stored *inline* below their field name
   (`^Customer(1,"profile","customerType")="1"`) instead of in a global per type
@@ -143,11 +152,14 @@
 - Performance: point operations go through one thread-local view key and each
   subscript walk allocates one cursor key. Saving a record is ~25% faster,
   loading it ~2x faster.
+- Index globals now start with `%` and keep the type name's case while
+  upper-casing only the field name: `^CityISO3` becomes `^%CityISO3`. Kill the
+  old `^<Table><FIELD>` index globals and re-save the records when upgrading.
 - Index global names are now derived with `indexNamePart` (field name upper
   cased, everything YottaDB does not allow removed), so a field with an
   underscore in its name can be indexed: `user_id {.INDEX: "id".}` is stored in
-  `^OrderUSERID` instead of the invalid `^OrderUSER_ID`. All-alphanumeric field
-  names keep the global they had, so no data has to be migrated.
+  `^%OrderUSERID` instead of the invalid `^OrderUSER_ID`. All-alphanumeric field
+  names keep the global they had, apart from the new `%` prefix.
 - New public helpers for query layers: `indexGlobal`, `indexValueOf`,
   `indexNamePart`,
   `indexRecords`, `indexRecordsPrefix`, `indexAll`, `tryLoadObject` and

@@ -32,7 +32,7 @@ for city in sql(City, "WHERE country = 'CH' ORDER BY name LIMIT 10"):
   (`saveObject(id, obj)` -> depth 1, `saveObject(@[country, city], obj)` ->
   depth 2);
 - `{.INDEX: "idField".}` fields are additionally stored as
-  `^<Table><FIELD>(value, record key...)`, see
+  `^%<Type><FIELD>(value, record key...)`, see
   [object_serialization.md](object_serialization.md#indexing).
 
 Both are maintained automatically by `saveObject`/`deleteObject`, so a query
@@ -41,7 +41,7 @@ layer never has to write index entries itself.
 **Upgrading:** index entries written by older versions use
 `(value, idFieldValue)` instead of `(value, record key...)`. Queries ignore such
 entries (the referenced record cannot be found), but the nodes linger - `Kill`
-the `^<Table><FIELD>` globals and re-save the records once.
+the `^%<Type><FIELD>` globals and re-save the records once.
 
 ## The typed builder
 
@@ -351,8 +351,9 @@ discard select(Person).where(city == "Zug").deleteAll
 - A join takes exactly one equality condition (no `AND`/`OR` in `ON`, no outer
   joins) and joins two tables, not a chain of them. Joins cannot be combined
   with `groupBy`.
-- The index of a field is `^<Table><FIELD>`, where `<FIELD>` is the field name
-  upper cased without underscores (`user_id` -> `^OrderUSERID`).
+- The index of a field is `^%<Type><FIELD>`, where `<Type>` is the type name
+  as spelled and `<FIELD>` the field name upper cased without underscores
+  (`user_id` -> `^%OrderUSERID`).
 - No joins and no projections. A query uses one index group; an
   `or` chain is only index-served when every alternative is indexable.
 - `endswith`/`%x` has no index support (full scan), and `like`/`startsWith`

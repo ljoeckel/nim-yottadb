@@ -262,9 +262,10 @@ func isPostfixName(node: NimNode): bool =
     postfixKind(node.strVal.toUpperAscii()) != pkNone
 
 func isYdbPrefixNode(node: NimNode): bool {.inline.} =
-    ## `^` (global) or `@` (indirection)
+    ## `^` (global), `^%` (global whose name starts with `%`) or `@` (indirection)
     node.kind in {nnkIdent, nnkSym} and
-        (node.strVal == "^" or node.strVal == INDIRECTION)
+        (node.strVal == "^" or node.strVal == "^%" or
+         node.strVal == INDIRECTION)
 
 func isIndirectCall(node: NimNode): bool {.inline.} =
     ## `@var(subscripts...)` parses as Call(Prefix(@, var), subs...)
@@ -428,7 +429,7 @@ proc applyValueOps(read: NimNode; ops: seq[NimNode]): NimNode =
 type
   VarSpec = object
     ## One variable of a DSL statement: `^GBL(1, $id).seqInt = "x"`.
-    prefix: NimNode         ## "^", "@", "$", "+^", "-^" (string literal) or nil
+    prefix: NimNode         ## "^", "^%", "@", "$", "+^", "-^" (string literal) or nil
     name: NimNode           ## literal name or runtime expression (`@gbl`)
     value: NimNode          ## `= value`, `default=..`, `by=..` or nil
     subs: seq[NimNode]      ## subscript expressions
@@ -1388,7 +1389,7 @@ const
                     "Increment", "Lock", "Query", "QueryItr", "Order",
                     "OrderItr"]
   # `^` = global, `@` = indirection (the name is resolved at runtime)
-  YDB_PREFIXES = ["^", INDIRECTION]
+  YDB_PREFIXES = ["^", "^%", INDIRECTION]
 
 func isYdbWrite(node: NimNode): bool {.inline.} =
     ## `^Global(..) = value`, `@var = value`, `@var(..) = value`

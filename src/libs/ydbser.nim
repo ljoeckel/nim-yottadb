@@ -5,7 +5,9 @@ import libs/libydb
 
 # Public API
 proc deleteObject*[T](subs: seq[string], globalName: string = $typeof(T));
+proc deleteObject*[T: object](o: T, globalName: string = $typeof(T));
 proc saveObject*[T: object](subs: seq[string]; o: T, globalName: string = $typeof(T));
+proc saveObject*[T: object](o: T, globalName: string = $typeof(T));
 proc loadObject*[T](subs: seq[string], globalName: string = $typeof(T)): T;
 proc tryLoadObject*[T](subs: seq[string], globalName: string = $typeof(T)): Option[T];
 
@@ -22,6 +24,7 @@ proc store[T](global: string, subs: seq[string], k: string; x: seq[T] | SomeSet[
 proc store[K, V](global: string, subs: seq[string], kv: string; o: (Table[K, V]|OrderedTable[K, V]));
 proc store[T](global: string, subs: seq[string], k: string; o: Option[T]);
 proc store[T](global: string, subs: seq[string], k: string; o: T);
+proc storeRef[T](global: string, subs: seq[string], k: string; x: seq[T]);
 
 proc load(global: string, subs: seq[string], k: string; x: var bool);
 proc load(global: string, subs: seq[string], k: string; x: var char);
@@ -36,6 +39,7 @@ proc load[K, V](global: string, subs: seq[string], kv: string; o: var (Table[K, 
 proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]);
 proc load[T](global: string, subs: seq[string], k: string; o: var T);
 proc load[T: var object](gbl: string, subs: seq[string]; o: var T);
+proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]);
 
 proc delete(global: string, subs: seq[string], k: string; x: bool);
 proc delete(global: string, subs: seq[string], k: string; x: char);
@@ -94,19 +98,48 @@ proc walkKey(name: string, subs: openArray[string]): YdbKey =
 
 template INDEX*(id: string) {.pragma.}
 ## Marks a field as indexed: `name {.INDEX: "id".}: string` keeps
-## `^<Table>NAME(value, id)` up to date on save/delete. The field name is
-## upper cased and stripped of everything that a YottaDB global name cannot
-## contain, so `user_id` is indexed as `^<Table>USERID`.
+## `^%<Type>NAME(value, id)` up to date on save/delete. Index globals start
+## with `%`, keep the type name's case, and upper-case the field name (which
+## is also stripped of everything that a YottaDB global name cannot contain),
+## so `user_id` of `Order` is indexed as `^%OrderUSERID`.
+
+template ID*() {.pragma.}
+## Marks the primary key field of a type: `id {.ID.}: int`.
+##
+## `saveObject(o)` and `deleteObject(o)` then derive the record key from the
+## field value instead of the caller passing it, and `{.REF.}` fields store
+## only the value of this field. Several `{.ID.}` fields form a composite key
+## (subscripts in declaration order); `{.REF.}` requires exactly one.
+
+template REF*() {.pragma.}
+## Marks a `seq[object]` field that stores only the primary keys of its
+## elements in the owning record, while the elements themselves live in the
+## global of their own type:
+##
+## .. code-block:: nim
+##   type
+##     POI = object
+##       id {.ID.}: int
+##     City = object
+##       pois {.REF.}: seq[POI]
+##
+## Saving writes `^POI(<id>, ...)` for every element and
+## `^City(subs..., "pois", 0) = <id>` for the list. Loading resolves the ids
+## back to objects and raises `YdbError` when a referenced record is missing.
+## Deleting the owning record removes only the id list, never the referenced
+## records.
 
 type
   IndexEntry = object
     field: string        # indexed field, e.g. "name"
     idField: string      # field holding the record id, e.g. "id"
-    indexGlobal: string  # e.g. "^CustomerNAME"
+    indexGlobal: string  # e.g. "^%CustomerNAME"
 
 func tableName(global: string): string =
-  ## The data global without the leading `^`.
-  if global.startsWith("^"): global[1 .. ^1] else: global
+  ## The data global without the leading `^` (and `%`) prefix.
+  result = global
+  if result.startsWith("^"): result = result[1 .. ^1]
+  if result.startsWith("%"): result = result[1 .. ^1]
 
 func indexNamePart*(field: string): string =
   ## The part of an index global that comes from the field name: `name` ->
@@ -125,6 +158,13 @@ func indexNamePart*(field: string): string =
         "ydbser: the field name '" & field & "' cannot be used as an index " &
         "name - it may only contain letters, digits and '_'")
 
+func indexGlobalName(global: string, field: string): string =
+  ## The index global for `field` of the table stored in `global`:
+  ## `^%<Type><FIELD>`. The `%` prefix marks index globals, the type name
+  ## keeps its case, the field name is upper cased and drops characters that a
+  ## YottaDB global name cannot contain.
+  "^%" & tableName(global) & indexNamePart(field)
+
 func indexValueOf*[T](x: T): string =
   ## Canonical text of an indexed value - what `addIndex` stores as the first
   ## index subscript and what a query has to look up. Enums (including `bool`)
@@ -134,13 +174,42 @@ func indexValueOf*[T](x: T): string =
   else: $x
 
 proc indexGlobal*[T](field: string, globalName: string = $typeof(T)): string =
-  ## The global that indexes `field` of `T`, e.g. `"^CityCITY"` (or
-  ## `"^OrderUSERID"` for a field `user_id`).
+  ## The global that indexes `field` of `T`, e.g. `"^%CityCITY"` (or
+  ## `"^%OrderUSERID"` for a field `user_id`).
   ##
-  ## The layout of an entry is `^<Table><FIELD>(value, record subs...)` - the
+  ## The layout of an entry is `^%<Type><FIELD>(value, record subs...)` - the
   ## record key is stored as index subscripts, so any (multi subscript) record
   ## can be loaded from an index hit.
-  "^" & tableName(globalName) & indexNamePart(field)
+  indexGlobalName(globalName, field)
+
+proc idValues[T](o: T): seq[string] =
+  ## The values of the `{.ID.}` field(s) of `o`, as index text.
+  for name, value in fieldPairs(o):
+    when value.hasCustomPragma(ID):
+      when value is string:
+        result.add value
+      elif value is SomeNumber or value is char or value is enum:
+        result.add indexValueOf(value)
+      else:
+        raise newException(YdbError,
+          "ydbser: the {.ID.} field '" & name & "' of '" & $typeof(T) &
+          "' must be a string, number, char or enum")
+
+proc singleId[T](o: T): string =
+  ## The single `{.ID.}` value of `o` (used by `{.REF.}` fields).
+  let ids = idValues(o)
+  if ids.len != 1:
+    raise newException(YdbError,
+      "ydbser: '" & $typeof(T) & "' needs exactly one {.ID.} field to be " &
+      "used as a reference, but has " & $ids.len)
+  ids[0]
+
+proc idKey[T](o: T): seq[string] =
+  ## The record key derived from the `{.ID.}` field(s) of `o`.
+  result = idValues(o)
+  if result.len == 0:
+    raise newException(YdbError,
+      "ydbser: '" & $typeof(T) & "' has no {.ID.} field")
 
 proc indexEntries[T](global: string, o: T): seq[IndexEntry] =
   ## The index globals maintained for `T`, derived from the `{.INDEX: "id".}`
@@ -149,8 +218,7 @@ proc indexEntries[T](global: string, o: T): seq[IndexEntry] =
     when value.hasCustomPragma(INDEX):
       result.add IndexEntry(field: name,
                             idField: value.getCustomPragmaVal(INDEX),
-                            indexGlobal: "^" & tableName(global) &
-                                         indexNamePart(name))
+                            indexGlobal: indexGlobalName(global, name))
 
 proc storedValues(global: string, subs: openArray[string],
                   field: string): seq[string] =
@@ -190,7 +258,12 @@ proc addIndex[T](global: string, subs: openArray[string], o: T) =
   for e in indexEntries(global, o):
     for name, value in fieldPairs(o):
       if name == e.field:
-        when value is seq[string]:
+        when value.hasCustomPragma(REF):
+          # A reference list is indexed by the referenced ids - no lookup of
+          # the referenced records is needed.
+          for elem in value:
+            addIndexEntry(e, subs, singleId(elem))
+        elif value is seq[string]:
           for v in value: addIndexEntry(e, subs, v)
         elif value is Option[string]:
           if value.isSome: addIndexEntry(e, subs, value.get())
@@ -348,7 +421,13 @@ proc store[T](global: string, subs: seq[string], k: string; o: T) =
   var subscpy = subs
   subscpy.add k
   for fn, fv in fieldPairs(o):
-    store(global, subscpy, fn, fv)
+    when fv.hasCustomPragma(REF):
+      when fv is seq:
+        storeRef(global, subscpy, fn, fv)
+      else:
+        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+    else:
+      store(global, subscpy, fn, fv)
 
 proc saveObject*[T: object](subs: seq[string]; o: T, globalName: string = $typeof(T)) =
   let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
@@ -356,14 +435,69 @@ proc saveObject*[T: object](subs: seq[string]; o: T, globalName: string = $typeo
   # finally index the new values.
   dropIndex(gbl, subs, o)
   for fn, fv in fieldPairs(o):
-    store(gbl, subs, fn, fv)
+    when fv.hasCustomPragma(REF):
+      when fv is seq:
+        storeRef(gbl, subs, fn, fv)
+      else:
+        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+    else:
+      store(gbl, subs, fn, fv)
   addIndex(gbl, subs, o)
+
+proc saveObject*[T: object](o: T, globalName: string = $typeof(T)) =
+  ## Save `o` under the key derived from its `{.ID.}` field(s).
+  saveObject(idKey(o), o, globalName)
 
 proc saveObject*[T: object](id: string, o: T, globalName: string = $typeof(T)) =
   saveObject(@[id], o, globalName)
 
 proc saveObject*[T: object](id: int, o: T, globalName: string = $typeof(T)) =
   saveObject(@[$id], o, globalName)
+
+
+#-----------------------------
+# References ({.REF.} / {.ID.})
+#-----------------------------
+
+proc storeRef[T](global: string, subs: seq[string], k: string; x: seq[T]) =
+  ## Store a `{.REF.}` field: the owning record only keeps the ids of the
+  ## elements (`global(subs..., k, 0) = <id>`), the elements themselves are
+  ## saved as records in the global of their own type (`^<Type>(<id>, ...)`).
+  var subscpy = subs
+  subscpy.add k
+  deleteNode(global, subscpy, YDB_DEL_TREE)   # no stale references
+  var idx = 0
+  for elem in x:
+    let id = singleId(elem)
+    saveObject(@[id], elem)                   # cascade: ^<Type>(<id>, ...)
+    nodeKey.setKeyView(global, subs)
+    nodeKey.addSub(k)
+    nodeKey.addSub($idx)
+    ydb_set(nodeKey, id)
+    inc idx
+
+proc loadReferenced[T](id: string): T =
+  ## Load the record `^<Type>(<id>)`; unlike `loadObject` a missing record is
+  ## an error - a reference pointing at nothing is a data defect.
+  let gbl = "^" & $typeof(T)
+  if dataNode(gbl, [id]) < 10:
+    raise newException(YdbError,
+      "ydbser: referenced " & $typeof(T) & " '" & id & "' does not exist in " &
+      gbl)
+  load(gbl, @[id], result)
+
+proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]) =
+  ## Resolve the ids stored by `storeRef` back to the referenced records.
+  x.setLen(0)
+  var subscripts = @subs
+  subscripts.add k
+  subscripts.add("")
+  var key = walkKey(global, subscripts)
+  var sub: string
+  while ydb_subscript_next(key, sub) == YDB_OK:
+    let id = ydb_get(key)
+    if id.len == 0: continue
+    x.add loadReferenced[T](id)
   
 
 
@@ -500,11 +634,23 @@ proc load[T](global: string, subs: seq[string], k: string; o: var T) =
   var subscpy = subs
   subscpy.add k
   for fn, fv in fieldPairs(o):
-    load(global, subscpy, fn, fv)
+    when fv.hasCustomPragma(REF):
+      when fv is seq:
+        loadRef(global, subscpy, fn, fv)
+      else:
+        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+    else:
+      load(global, subscpy, fn, fv)
 
 proc load[T: var object](gbl: string, subs: seq[string]; o: var T) =
   for fn, fv in fieldPairs(o):
-    load(gbl, subs, fn, fv)
+    when fv.hasCustomPragma(REF):
+      when fv is seq:
+        loadRef(gbl, subs, fn, fv)
+      else:
+        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+    else:
+      load(gbl, subs, fn, fv)
 
 proc loadObject*[T](subs: seq[string], globalName: string = $typeof(T)): T =
   let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
@@ -575,11 +721,16 @@ proc deleteObject*[T](subs: seq[string], globalName: string = $typeof(T)) =
   let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
   # A record is one tree, so the tree delete also removes embedded objects and
   # seq[object] elements. The index entries are keyed by the field values that
-  # are still stored, so read the record first.
+  # are still stored in the database, so `dropIndex` has to run first. A
+  # default value is enough for the `{.INDEX.}` pragmas, which means a record
+  # whose references are already missing can still be deleted.
   var obj: T
-  load(gbl, subs, obj)
   dropIndex(gbl, subs, obj)
   deleteNode(gbl, subs, YDB_DEL_TREE)
+
+proc deleteObject*[T: object](o: T, globalName: string = $typeof(T)) =
+  ## Delete the record of `o`, using the key derived from its `{.ID.}` field(s).
+  deleteObject[T](idKey(o), globalName)
 
 proc deleteObject*[T](id: int) =
   deleteObject[T](@[$id])

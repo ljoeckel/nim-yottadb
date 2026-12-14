@@ -1,0 +1,13 @@
+country,iso_code,poi_name,category,latitude,longitude
+Spain,ESP,Barcelona,Sagrada Familia,Monument,41.4036,2.1744
+France,FRA,Paris,Eiffel Tower,Monument,48.8584,2.2945
+Italy,ITA,Rom,Colosseum,Historic Site,41.8902,12.4922
+United Kingdom,GB,London,Tower of London,Historic Site,51.5081,-0.0759
+Germany,DEU,Berlin,Brandenburg Gate,Monument,52.5163,13.3777
+United States,USA,New York,Statue of Liberty,Monument,40.6892,-74.0445
+Japan,JPN,Tokyo,Mount Fuji,Natural Landmark,35.3606,138.7274
+Brazil,BRZ,Rio de Janeiro,Christ the Redeemer,Monument,-22.9519,-43.2105
+Australia,AUS,Sydney,Sydney Opera House,Cultural Venue,-33.8568,151.2153
+Egypt,EGY,Kairo,Great Pyramid of Giza,Historic Site,29.9792,31.1342
+India,IND,Mumbai,Taj Mahal,Monument,27.1751,78.0421
+Peru,PER,Machu Picchu,Machu Picchu,Historic Site,-13.1631,-72.5450

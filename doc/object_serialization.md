@@ -71,35 +71,88 @@ Registration = object of RootObj
         status: string
         time: string
 ```
-For each index a separate global is created. The field value and the record key
-are part of the subscript:
+For each index a separate global is created. Index globals always start with
+`^%`, followed by the type name as spelled and the upper-cased field name:
 
-    ^<Table><FIELD>(value, record subscripts...)
+    ^%<Type><FIELD>(value, record subscripts...)
 
 so a record saved as `saveObject(@["CH", "Zug"], city)` is indexed as
-`^CityNAME("Zug","CH","Zug")=""`. Single subscript records keep the short form
-(`^RegistrationEMAIL("lothar@web.de",4)=""`). Index values are compared as
-text; enums (including `bool`) are indexed by their ordinal and numbers by their
-canonical text, so they also sort numerically.
+`^%CityNAME("Zug","CH","Zug")=""`. Single subscript records keep the short
+form (`^%RegistrationEMAIL("lothar@web.de",4)=""`). Index values are compared
+as text; enums (including `bool`) are indexed by their ordinal and numbers by
+their canonical text, so they also sort numerically.
 
-`<FIELD>` is the field name upper cased with everything that a YottaDB global
-name cannot contain removed, so a field `user_id` is indexed as `^OrderUSERID`
-(YottaDB allows only letters and digits in a global name). Two fields of one
-type cannot collide that way, because Nim identifiers ignore underscores and
-compare case insensitively.
+`<Type>` keeps the case of the type name; `<FIELD>` is upper cased and has
+everything that a YottaDB global name cannot contain removed, so a field
+`user_id` of `Order` is indexed as `^%OrderUSERID` (YottaDB allows only letters
+and digits in a global name). Two fields of one type cannot collide that way,
+because Nim identifiers ignore underscores and compare case insensitively.
 
 Indexes can be used by the query layer, see [sql.md](sql.md).
 ```
-List ^RegistrationEMAIL
-^RegistrationEMAIL("lothar.joeckel@gmail.com",1)=""
-^RegistrationEMAIL("lothar.joeckel@web.de",3)=""
-^RegistrationEMAIL("lothar@web.de2",4)=""
+List ^%RegistrationEMAIL
+^%RegistrationEMAIL("lothar.joeckel@gmail.com",1)=""
+^%RegistrationEMAIL("lothar.joeckel@web.de",3)=""
+^%RegistrationEMAIL("lothar@web.de2",4)=""
 
-List ^RegistrationCOUNTRY
-^RegistrationCOUNTRY("Spain",1)=""
-^RegistrationCOUNTRY("Switzerland",3)=""
-^RegistrationCOUNTRY("Switzerland",4)=""
+List ^%RegistrationCOUNTRY
+^%RegistrationCOUNTRY("Spain",1)=""
+^%RegistrationCOUNTRY("Switzerland",3)=""
+^%RegistrationCOUNTRY("Switzerland",4)=""
 ```     
+
+## Primary keys and references
+
+A field marked with `{.ID.}` is the primary key of its type. The record key no
+longer has to be passed to `saveObject` / `deleteObject`:
+
+```nim
+type
+  POI = object
+    id {.ID.}: int
+    poi_name {.INDEX: "id".}: string
+
+var poi = POI(id: 107, poi_name: "Bahnhof")
+saveObject(poi)                  # ^POI("107", ...)
+deleteObject(poi)                # deletes ^POI("107")
+```
+
+Several `{.ID.}` fields form a composite key; their values become the
+subscripts in declaration order. The ID field must be a string, number, char
+or enum.
+
+A `seq[object]` field marked `{.REF.}` does not embed its elements. The record
+only stores the primary key of each element, while the elements themselves are
+saved in the global of their own type:
+
+```nim
+type
+  City = object
+    id {.ID.}: string
+    pois {.REF.}: seq[POI]
+
+let city = City(id: "C1", pois: @[POI(id: 107, poi_name: "Bahnhof")])
+saveObject(city)
+```
+
+writes
+
+```
+^POI("107","id")=107
+^POI("107","poi_name")="Bahnhof"
+^City("C1","pois",0)="107"
+```
+
+- `saveObject` saves the referenced records too (cascade) and replaces the id
+  list, so removed elements leave no stale ids. Referenced records are never
+  deleted; deleting the owner deletes only the id list.
+- `loadObject[City]` resolves every id with `loadObject[POI]` and **raises
+  `YdbError`** when a referenced record is missing (a dangling reference).
+- `deleteObject[City]` still works when a referenced record is already gone.
+- An index on a `{.REF.}` field indexes the ids without loading the records:
+  `pois {.REF, INDEX: "id".}` gives `^%CityPOIS("107","C1")=""`.
+- `{.REF.}` is only valid on `seq[object]` fields and requires the element type
+  to have exactly one `{.ID.}` field.
 
 ### Example:
 ```nim

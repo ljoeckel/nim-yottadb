@@ -1,19 +1,38 @@
 import yottadb
-import std/[parsecsv, streams, strutils]
+import ydbutils
+import std/[parsecsv, streams, strutils, strformat]
 import std/[os, posix, math]
 
-type City = object
-    lat: float
-    lng: float
-    population: int
-    city {.INDEX: "id".}: string
-    city_ascii: string
-    country: string
-    iso2: string
-    iso3 {.INDEX: "id".}: string
-    admin_name: string
-    capital: string
-    id: string
+type
+    #country,iso_code,poi_name,category,latitude,longitude
+    POI = object
+        id {.ID.}: int
+        country: string
+        city: string
+        iso3: string
+        poi_name {.INDEX: "id".}: string
+        category: string
+        latitude: float
+        longitude: float
+
+    City = object
+        id {.ID.} : string
+        iso3 {.INDEX: "id".}: string
+        city {.INDEX: "id".}: string
+        #id: string
+        #iso3 {.ID, INDEX: "id".}: string
+        #city {.ID, INDEX: "id".}: string
+        lat: float
+        lng: float
+        population: int
+        city_ascii: string
+        country: string
+        iso2: string
+        admin_name: string
+        capital: string
+        pois {.REF.}: seq[POI]
+
+
 
 func getFloat(s: string): float =
     try: result = parseFloat(s)
@@ -29,15 +48,20 @@ proc setupCities() =
     var worldCities = "worldcities.csv"
     if not fileExists(worldCities):
         worldCities = "./src/examples/geo/worldcities.csv"
-
     let stream = newFileStream(worldCities, fmRead)
     if stream == nil: quit("Could not open " & worldCities)
-
     var parser: CsvParser
     open(parser, stream, worldCities)
     readHeaderRow(parser) # Optional: loads column names into parser.headers
 
     while readRow(parser):
+        let id = Increment ^CNT("poi")
+        let poi = POI(
+            id: id,
+            poi_name: fmt"Some POI {id}",
+            category: "Sehenswürdigkeit"
+        )  
+
         let rows = parser.row
         let city = City(
             city: rows[0],
@@ -50,10 +74,41 @@ proc setupCities() =
             admin_name: rows[7],
             capital: rows[8],
             population: getFloat(rows[9]).int,
-            id: rows[10]
+            id: rows[10],
+            pois: @[poi]
         )    
-        let id = @[city.iso3, city.city]
-        saveObject(id, city)
+
+        #let id = @[city.iso3, city.city]
+        #saveObject(id, city)
+        saveObject(city)
+
+proc setupPoi() =
+    var csv = "poi.csv"
+    if not fileExists(csv):
+        csv = "./src/examples/geo/poi.csv"
+    let stream = newFileStream(csv, fmRead)
+    if stream == nil: quit("Could not open " & csv)
+    var parser: CsvParser
+    open(parser, stream, csv)
+    readHeaderRow(parser) # Optional: loads column names into parser.headers
+
+    while readRow(parser):
+        let rows = parser.row
+        let poi = POI(
+            id: Increment ^CNT("poi"),
+            country: rows[0],
+            iso3: rows[1],
+            city: rows[2],
+            poi_name: rows[3],
+            category: rows[4],
+            latitude: getFloat(rows[5]),
+            longitude: getFloat(rows[6]),
+        )  
+
+        #let id = @[poi.id]
+        #saveObject(poi.id, poi)
+        saveObject(poi)
+
 
 
 proc getCity(country: string, city: string): City =
@@ -62,85 +117,105 @@ proc getCity(country: string, city: string): City =
 
 
 if isMainModule:
-    Kill ^City
+    Kill: 
+        ^City
+        ^POI
+        ^%CityISO3
+        ^%CityCITY
+        ^%POIPOINAME
+        ^%POIISO3
+        ^%POICATEGORY
+        ^CNT("poi")
     setupCities()
+    #setupPoi()
 
-    for country in OrderItr ^City:
-      for numberOfCities in OrderItr ^City(country).count:
-        echo country, " Cities: ", numberOfCities
+    # for country in OrderItr ^City:
+    #   for numberOfCities in OrderItr ^City(country).count:
+    #     echo country, " Cities: ", numberOfCities
 
-    # `from -> to` is an inclusive subscript range. Keys are compared in
-    # YottaDB collation, so "H" is the first key after every "G..." name.
-    echo "All countries in range CH..DEU"
-    for country in OrderItr ^City("CRI".."DEU"):
-        echo country
-        # Both '..' and '->' may be used
-        for city in OrderItr ^City(country, "X"->"Zz"):
-            echo "  ", city
+    # # `from -> to` is an inclusive subscript range. Keys are compared in
+    # # YottaDB collation, so "H" is the first key after every "G..." name.
+    # echo "All countries in range CH..DEU"
+    # for country in OrderItr ^City("CRI".."DEU"):
+    #     echo country
+    #     # Both '..' and '->' may be used
+    #     for city in OrderItr ^City(country, "X"->"Zz"):
+    #         echo "  ", city
 
-    # `rx".."` filters the walked keys with a regular expression. A literal
-    # subscript addresses the node, so the cities of DEU are walked.
-    echo "Cities of DEU matching /(hausen|bad|tal|furt)$/"
-    for city in OrderItr ^City("DEU", rx"(hausen|bad|tal|furt)$"):
-        echo "  ", city
+    # # `rx".."` filters the walked keys with a regular expression. A literal
+    # # subscript addresses the node, so the cities of DEU are walked.
+    # echo "Cities of DEU matching /(hausen|bad|tal|furt)$/"
+    # for city in OrderItr ^City("DEU", rx"(hausen|bad|tal|furt)$"):
+    #     echo "  ", city
 
-    for cnt in OrderItr ^City("DEU").count:
-        echo "Have ", cnt, " cities in DEU"
+    # for cnt in OrderItr ^City("DEU").count:
+    #     echo "Have ", cnt, " cities in DEU"
     
-    echo "In Range Im->Isz"
-    for city in OrderItr ^City("DEU", "Im" -> "Isz"):
-        echo "  ", city
+    # echo "In Range Im->Isz"
+    # for city in OrderItr ^City("DEU", "Im" -> "Isz"):
+    #     echo "  ", city
 
-    echo "In Range Im->Isz, rx'(heim|Süd|burg)$'"
-    for city in OrderItr ^City("DEU", "Im" -> "Isz", rx"(heim|Süd|burg)$"):
-        echo "  ", city
+    # echo "In Range Im->Isz, rx'(heim|Süd|burg)$'"
+    # for city in OrderItr ^City("DEU", "Im" -> "Isz", rx"(heim|Süd|burg)$"):
+    #     echo "  ", city
 
-    for c in select(City, keyDepth = 2).where(iso3 == "DEU").where(city > "Z").where(city < "a").orderBy(city).limit(10):
-        echo c.iso3, " ", c.city
+    # for c in select(City, keyDepth = 2).where(iso3 == "DEU").where(city > "Z").where(city < "a").orderBy(city).limit(10):
+    #     echo c.iso3, " ", c.city
 
-    for c in select(City, keyDepth = 2).where(city like "%ade%" and iso3 like "D%").orderBy(city):
-        echo c.iso3, " ", c.city        
+    # for c in select(City, keyDepth = 2).where(city like "%ade%" and iso3 like "D%").orderBy(city):
+    #     echo c.iso3, " ", c.city        
 
-    for c in select(City, keyDepth = 2).where(iso3 == "DEU"): #.orderByDesc(population):
-        echo c.iso3," ", c.population
-    for c in select(City, keyDepth = 2):
-        echo c.iso3," ", c.city, " ", c.population        
+    # for c in select(City, keyDepth = 2).where(iso3 == "DEU"): #.orderByDesc(population):
+    #     echo c.iso3," ", c.population
+    # for c in select(City, keyDepth = 2):
+    #     echo c.iso3," ", c.city, " ", c.population        
 
-    for c in select(City, keyDepth = 2).where(iso3 == "DEU" or iso3 = "CHE"):
-        echo c.iso3," ", c.population
+    # for c in select(City, keyDepth = 2).where(iso3 == "DEU" or iso3 = "CHE"):
+    #     echo c.iso3," ", c.population
 
-    for r in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
-        echo r.iso3," ", r.population    # total population per country
+    # for r in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
+    #     echo r.iso3," ", r.population    # total population per country
 
-    for r in select(City, keyDepth = 2).groupBy(iso3, total = sum(population),
-                                                cities = count(),
-                                                biggest = max(population),
-                                                mean = avg(population)):
-        echo r.iso3," total population:", r.total, " # cities:", r.cities,
-             " biggest:", r.biggest, " mean:", r.mean
+    # for r in select(City, keyDepth = 2).groupBy(iso3, total = sum(population),
+    #                                             cities = count(),
+    #                                             biggest = max(population),
+    #                                             mean = avg(population)):
+    #     echo r.iso3," total population:", r.total, " # cities:", r.cities,
+    #          " biggest:", r.biggest, " mean:", r.mean
     
 
-    for r in select(City, keyDepth = 2).groupBy(iso3, admin_name, sum(population)):
-        echo r.iso3," ", r.admin_name, " ", r.population
+    # for r in select(City, keyDepth = 2).groupBy(iso3, admin_name, sum(population)):
+    #     echo r.iso3," ", r.admin_name, " ", r.population
 
-    for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population)):
-        echo r.iso3," ", r.admin_name, " ", r.population
+    # for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population)):
+    #     echo r.iso3," ", r.admin_name, " ", r.population
 
     var total = 0
     for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population)):
-        echo r.iso3," ", r.admin_name, " ", r.population
+        #echo r.iso3," ", r.admin_name, " ", r.population
+        echo r
         inc(total, r.population)
     echo "Total population=", total
 
-    # Subquery
-    # sum(population) = for country
-    for country in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
-        # sum(population) = for admin_name
-        for r in select(City, keyDepth = 2).where(iso3 == country.iso3).groupBy(iso3, admin_name, city, sum(population)):
-            echo r
-        echo country
+    # # Subquery
+    # # sum(population) = for country
+    # for country in select(City, keyDepth = 2).groupBy(iso3, sum(population)):
+    #     # sum(population) = for admin_name
+    #     for r in select(City, keyDepth = 2).where(iso3 == country.iso3).groupBy(iso3, admin_name, city, sum(population)):
+    #         echo r
+    #     echo country
 
-    for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population), cities = count()):
-        echo r.iso3," ", r.admin_name, ", #of cities:", r.cities, " population:", r.population
+    for r in select(City).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population), cities = count()):
+        #echo r.iso3," ", r.admin_name, " ", r.city, ", #of cities:", r.cities, " population:", r.population
+        echo r
+
+    #for r in select(City, keyDepth = 2).where(iso3 == "DEU").groupBy(iso3, admin_name, sum(population), cities = count()):
+    #    echo r.iso3," ", r.admin_name, ", #of cities:", r.cities, " population:", r.population
 
 
+    #for r in select(City, keyDepth = 2).where(iso3 == "DEU"):
+    #    echo r
+
+    # Find city names that are used more than once
+    for r in select(City).groupBy(city, cnt = count()):
+        if r.cnt > 1: echo r

@@ -2,7 +2,7 @@
 ##
 ## A record is one tree (`^Customer(1, ...)`), so a table is the set of nodes
 ## with a fixed key depth below a global. Fields marked with the `{.INDEX.}`
-## pragma additionally live in `^<Table><FIELD>(value, record key...)`, which
+## pragma additionally live in `^%<Type><FIELD>(value, record key...)`, which
 ## lets the query layer answer equality and prefix lookups and `ORDER BY` walks
 ## without scanning the table.
 ##

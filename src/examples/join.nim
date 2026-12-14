@@ -7,7 +7,7 @@ type
 
     Order = object
         order_id: int
-        user_id {.INDEX: "order_id".}: int   # indexed as ^OrderUSERID
+        user_id {.INDEX: "order_id".}: int   # indexed as ^%OrderUSERID
         item: string
 
 proc newUser(id: int, name: string, city: string): User =

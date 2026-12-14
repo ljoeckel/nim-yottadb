@@ -53,6 +53,19 @@ type
     flags: set[char]
     scores: seq[int]
 
+  PoiRec = object
+    id {.ID.}: int
+    poi_name {.INDEX: "id".}: string
+
+  CityRef = object
+    id {.ID.}: string
+    name: string
+    pois {.REF.}: seq[PoiRec]
+
+  TownRef = object
+    id {.ID.}: string
+    pois {.REF, INDEX: "id".}: seq[PoiRec]
+
 
 proc createData(kb: int): string =
   # create a binary string
@@ -131,8 +144,8 @@ proc testMultipleNestedTypes() =
 proc testSeqShrink() =
   ## A shorter seq/set must not leave the old elements behind.
   Kill: ^Contact
-  Kill: ^ContactNAME
-  Kill: ^ContactEMAILS
+  Kill: ^%ContactNAME
+  Kill: ^%ContactEMAILS
   var c = Contact(id: "1", name: "Bob", emails: @["bob@x", "b@y"],
                   tags: @["a", "b", "c"], flags: {'a', 'b', 'c'},
                   scores: @[10, 20, 30])
@@ -164,8 +177,8 @@ proc testSeqShrink() =
 proc testCharEmpty() =
   ## A char with no node value must stay at its default instead of raising.
   Kill: ^Contact
-  Kill: ^ContactNAME
-  Kill: ^ContactEMAILS
+  Kill: ^%ContactNAME
+  Kill: ^%ContactEMAILS
   var c = Contact(id: "2", name: "Ann", initial: 'Z')
   saveObject(@[c.id], c)
   assert loadObject[Contact](@["2"]).initial == 'Z'
@@ -179,40 +192,104 @@ proc testCharEmpty() =
 proc testIndexMaintenance() =
   ## Index entries follow updates and deletes of the indexed fields.
   Kill: ^Contact
-  Kill: ^ContactNAME
-  Kill: ^ContactEMAILS
+  Kill: ^%ContactNAME
+  Kill: ^%ContactEMAILS
   var c = Contact(id: "7", name: "Bob")
   saveObject(@[c.id], c)
-  assert 1 == Data ^ContactNAME("Bob", "7")
+  assert 1 == Data ^%ContactNAME("Bob", "7")
 
   # renaming the object removes the old index entry
   c.name = "Robert"
   saveObject(@[c.id], c)
-  assert 0 == Data ^ContactNAME("Bob", "7")
-  assert 1 == Data ^ContactNAME("Robert", "7")
+  assert 0 == Data ^%ContactNAME("Bob", "7")
+  assert 1 == Data ^%ContactNAME("Robert", "7")
 
   # commas are valid in an indexed value (no more key/value splitting)
   c.name = "Robert, Jr."
   saveObject(@[c.id], c)
-  assert 0 == Data ^ContactNAME("Robert", "7")
-  assert 1 == Data ^ContactNAME("Robert, Jr.", "7")
+  assert 0 == Data ^%ContactNAME("Robert", "7")
+  assert 1 == Data ^%ContactNAME("Robert, Jr.", "7")
 
   # seq fields are indexed per element
   c.emails = @["r@x", "r@y"]
   saveObject(@[c.id], c)
-  assert 1 == Data ^ContactEMAILS("r@x", "7")
-  assert 1 == Data ^ContactEMAILS("r@y", "7")
+  assert 1 == Data ^%ContactEMAILS("r@x", "7")
+  assert 1 == Data ^%ContactEMAILS("r@y", "7")
   c.emails = @["new@x"]
   saveObject(@[c.id], c)
-  assert 0 == Data ^ContactEMAILS("r@x", "7")
-  assert 0 == Data ^ContactEMAILS("r@y", "7")
-  assert 1 == Data ^ContactEMAILS("new@x", "7")
+  assert 0 == Data ^%ContactEMAILS("r@x", "7")
+  assert 0 == Data ^%ContactEMAILS("r@y", "7")
+  assert 1 == Data ^%ContactEMAILS("new@x", "7")
 
   # deleting the object clears its index entries
   deleteObject[Contact](@["7"])
   assert 0 == Data ^Contact("7")
-  assert 0 == Data ^ContactNAME("Robert, Jr.", "7")
-  assert 0 == Data ^ContactEMAILS("new@x", "7")
+  assert 0 == Data ^%ContactNAME("Robert, Jr.", "7")
+  assert 0 == Data ^%ContactEMAILS("new@x", "7")
+
+
+proc testIdAndRef() =
+  ## `{.ID.}` derives the record key, `{.REF.}` stores only the ids and
+  ## cascades the referenced records into their own global.
+  Kill:
+    ^PoiRec
+    ^%PoiRecPOINAME
+    ^CityRef
+    ^TownRef
+    ^%TownRefPOIS
+
+  var city = CityRef(id: "C1", name: "Zug",
+                     pois: @[PoiRec(id: 10, poi_name: "See"),
+                             PoiRec(id: 11, poi_name: "Altstadt")])
+  saveObject(city)                       # key comes from `id {.ID.}`
+
+  # the POIs were saved in their own global
+  assert 10 == Data ^PoiRec("10")
+  assert 10 == Data ^PoiRec("11")
+  assert "See" == Get ^PoiRec("10", "poi_name")
+  assert 1 == Data ^%PoiRecPOINAME("See", "10")
+  # the city only holds the ids
+  assert 10 == Data ^CityRef("C1")
+  assert "10" == Get ^CityRef("C1", "pois", 0)
+  assert "11" == Get ^CityRef("C1", "pois", 1)
+  assert 1 == Data ^CityRef("C1", "name")
+  assert 0 == Data ^CityRef("C1", "pois", 0, "poi_name")
+
+  # loading resolves the references
+  let loaded = loadObject[CityRef](@["C1"])
+  assert loaded == city
+
+  # replacing the list drops the old ids, the POI records stay
+  city.pois = @[PoiRec(id: 12, poi_name: "Zugersee")]
+  saveObject(city)
+  assert 1 == Data ^CityRef("C1", "pois", 0)
+  assert 0 == Data ^CityRef("C1", "pois", 1)
+  assert 10 == Data ^PoiRec("10")
+  assert 10 == Data ^PoiRec("12")
+  assert loadObject[CityRef](@["C1"]).pois == city.pois
+
+  # a dangling reference raises on load
+  deleteObject[PoiRec](12)
+  expect YdbError:
+    discard loadObject[CityRef](@["C1"])
+  # ... but the owner can still be deleted
+  deleteObject(city)
+  assert 0 == Data ^CityRef("C1")
+
+  # an index on a {.REF.} field indexes the ids without loading the records
+  var town = TownRef(id: "T1",
+                     pois: @[PoiRec(id: 20, poi_name: "Alpha"),
+                             PoiRec(id: 21, poi_name: "Beta")])
+  saveObject(town)
+  assert 1 == Data ^%TownRefPOIS("20", "T1")
+  assert 1 == Data ^%TownRefPOIS("21", "T1")
+  town.pois = @[PoiRec(id: 21, poi_name: "Beta")]
+  saveObject(town)
+  assert 0 == Data ^%TownRefPOIS("20", "T1")
+  assert 1 == Data ^%TownRefPOIS("21", "T1")
+  deleteObject(town)
+  assert 0 == Data ^%TownRefPOIS("21", "T1")
+  assert 10 == Data ^PoiRec("21")       # referenced record is not deleted
 
 
 when isMainModule:
@@ -222,3 +299,4 @@ when isMainModule:
     test "seq/set shrink on re-save": testSeqShrink()
     test "char field with a missing node": testCharEmpty()
     test "index maintenance": testIndexMaintenance()
+    test "id and ref": testIdAndRef()

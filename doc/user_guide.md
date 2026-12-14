@@ -790,12 +790,12 @@ let customer = Customer(id: 4711, name: "Alice", email: "alice@example.com")
 saveObject(customer.id, customer)
 ```
 
-Saving creates an index global named by appending the upper-cased indexed field
-name to the object type's global name. The index value is empty; its subscripts
-are the indexed value and then the referenced id. For the example, the entry
-is stored at `^CustomerEMAIL("alice@example.com","4711")`. `deleteObject`
-removes index entries for the object's current field values along with its
-record.
+Saving creates an index global named `^%<Type><FIELD>` from the object type
+name (case preserved) and the upper-cased indexed field name. The index value
+is empty; its subscripts are the indexed value and then the referenced id. For
+the example, the entry is stored at `^%CustomerEMAIL("alice@example.com","4711")`.
+`deleteObject` removes index entries for the object's current field values
+along with its record.
 
 When an indexed field changes, explicitly remove the old index entry before
 saving the new value; `saveObject` adds the new entry but does not discover and

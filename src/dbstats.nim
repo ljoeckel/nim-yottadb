@@ -2,7 +2,6 @@ import std/[strutils, posix, tables, times, math]
 import libs/dsl
 import libs/ydbimpl
 
-
 const mnemomics* = {
     "AFRA": "# of waits for instance freeze to release critical sections",
     "BREA": "# of waits for block read & decryption",
@@ -88,33 +87,41 @@ const mnemomics* = {
 }.toTable
 
 
-proc updateDBStats*(domainKey: string) =
+type
+    DBCounter* = object
+        mnemonic*: string
+        delta*: int
+
+
+proc getDBStats*(domainKey: string): seq[DBCounter] =
+    let pid = Get $JOB
     ydb_ci: "xzshow"
     for (key, value) in QueryItr RESULT("G",0).kv:
-        let fields = value.split(",")
-        for field in fields:
+        for field in value.split(","):
             let parts = field.split(":")
             let mnemonic = parts[0]
-            if mnemonic in mnemomics:
-                let value = parseInt(parts[1])
-                if value != 0:
-                    let pid = Get $JOB
-                    let tm = now().toTime().toUnix()
-                    let prevValue = Get ^DBStats(domainKey, mnemonic, pid)
-                    var delta: int
-                    if not prevValue.isEmptyOrWhitespace:
-                        delta = value - parseInt(prevValue)
-                    else:
-                        delta = value
-                    if delta > 0:
-                        #echo domainKey," ",mnemonic," prevValue=", prevValue, " value=", value, " delta=", delta
-                        Set: ^DBStats(domainKey, mnemonic, pid) = value
-                        Set: ^DBStatsDOMAIN(domainKey, mnemonic, tm, pid) = delta
+            var value = 0
+            try: value = parseInt(parts[1])
+            except: continue
+
+            let prevValue = Get ^DBStats(domainKey, mnemonic, pid).int
+            let delta = if prevValue > 0: value - prevValue else: value
+            if delta > 0:
+                Set: ^DBStats(domainKey, mnemonic, pid) = value
+                result.add(DBCounter(mnemonic: mnemonic, delta: delta))
+
+
+proc updateDBStats*(domainKey: string) =
+    let pid = Get $JOB
+    let tm = now().toTime().toUnix()
+    for stat in getDBStats(domainKey):
+        Set: ^DBStatsDOMAIN(domainKey, stat.mnemonic, tm, pid) = stat.delta
 
 
 proc getDomains*(): seq[string] =
     for domain in OrderItr ^DBStatsDOMAIN:
         result.add(domain)
+
 
 proc getMnemonics*(domain: string): seq[string] =
     for mnemonic in OrderItr ^DBStatsDOMAIN(domain,""):
