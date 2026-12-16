@@ -7,6 +7,7 @@ import libs/ydbci
 import libs/dsl
 import libs/ydbser
 import libs/ydbsql
+import libs/ydbgeo
 import dbstats
 import zippy 
 import lz4
@@ -19,6 +20,7 @@ export ydbci
 export dsl
 export ydbser
 export ydbsql
+export ydbgeo
 export dbstats
 export options          # `Option` results of queries (`first`, `leftJoin`)
 

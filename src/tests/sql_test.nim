@@ -370,6 +370,10 @@ type
     id {.ID.}: string
     name: string
     poi {.REF.}: JoinPoi
+  GeoCity = object
+    id {.ID.}: string
+    name {.INDEX: "id".}: string
+    pos: GeoPoint
 
 const CUSTOMERS = [(1, "Ann", "Bern"), (2, "Ben", "Zug"),
                    (3, "Cid", "Basel"), (4, "Dee", "Bern")]
@@ -525,6 +529,59 @@ proc testJoinRef() =
     ^JoinCity
     ^JoinPoi
 
+proc testGeoQueries() =
+  Kill:
+    ^GeoCity
+    ^%GeoCityNAME
+  let origin = initGeoPoint(50.1106, 8.6822)   # Frankfurt
+  saveObject(GeoCity(id: "F", name: "Frankfurt", pos: origin))
+  saveObject(GeoCity(id: "M", name: "Mainz",
+                     pos: initGeoPoint(50.0, 8.2711)))
+  saveObject(GeoCity(id: "B", name: "Berlin",
+                     pos: initGeoPoint(52.52, 13.405)))
+
+  assert loadObject[GeoCity](@["F"]).pos == origin
+  assert distanceKm(origin, origin) == 0.0
+  assert distanceSquaredKm(origin, origin) == 0.0
+  assert withinRadius(origin, origin, 0.1)
+
+  # radius search (function and method spelling)
+  var names: seq[string]
+  for c in select(GeoCity).where(withinRadius(pos, origin, 40.0)):
+    names.add c.name
+  names.sort()
+  assert names == @["Frankfurt", "Mainz"]
+
+  names = @[]
+  for c in select(GeoCity).where(pos.withinRadius(origin, 40.0)):
+    names.add c.name
+  names.sort()
+  assert names == @["Frankfurt", "Mainz"]
+
+  # square around the center and an explicit bounding box
+  names = @[]
+  for c in select(GeoCity).where(withinSquare(pos, origin, 40.0)):
+    names.add c.name
+  names.sort()
+  assert names == @["Frankfurt", "Mainz"]
+
+  let box = initGeoBox(49.9, 50.2, 8.0, 8.8)
+  names = @[]
+  for c in select(GeoCity).where(withinBox(pos, box)):
+    names.add c.name
+  names.sort()
+  assert names == @["Frankfurt", "Mainz"]
+
+  # combined with an indexed predicate
+  let one = select(GeoCity).where(name == "Mainz" and
+                                  withinRadius(pos, origin, 40.0)).all
+  assert one.len == 1 and one[0].name == "Mainz"
+  assert select(GeoCity).where(withinRadius(pos, origin, 1.0)).count == 1
+
+  Kill:
+    ^GeoCity
+    ^%GeoCityNAME
+
 when isMainModule:
   suite "SQL query layer":
     test "scan": testScan()
@@ -541,3 +598,4 @@ when isMainModule:
     test "nested field paths": testNestedFields()
     test "join": testJoin()
     test "join on ref": testJoinRef()
+    test "geo queries": testGeoQueries()

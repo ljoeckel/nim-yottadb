@@ -36,12 +36,19 @@ import std/[algorithm, macros, options, sets, strutils, tables]
 import ydbimpl
 import ydbtypes
 import ydbser
+import ydbgeo
 
 type
   CompareOp* = enum
     ## The comparison of a `where` predicate.
     coEq, coNe, coLt, coLe, coGt, coGe, coStartsWith, coContains, coEndsWith
     coLike          ## SQL `LIKE` pattern (`%` = any run, `_` = one character)
+    coWithinRadius  ## GeoPoint within a distance of a center
+    coWithinSquare  ## GeoPoint within a square around a center
+    coWithinBox     ## GeoPoint inside a GeoBox
+
+  CondSpec = tuple[field: string, op: CompareOp, value: NimNode,
+                   extra: seq[NimNode]]
 
   RowTest*[T] = proc (row: T): bool {.closure.}
 
@@ -257,8 +264,9 @@ func accessChain(base: NimNode, path: string): NimNode =
   for part in path.split('.'):
     result = newDotExpr(result, ident(part))
 
-proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode] =
-  ## `field == value`, `field.startsWith(x)`, `startsWith(field, x)`, ...
+proc unpackCond(n: NimNode): CondSpec =
+  ## `field == value`, `field.startsWith(x)`, `startsWith(field, x)`,
+  ## `withinRadius(field, center, km)`, `field.withinSquare(center, km)`, ...
   case n.kind
   of nnkPar:
     if n.len != 1:
@@ -276,7 +284,7 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
     let field = fieldPath(n[1])
     if field.len == 0:
       error("ydbsql: the left hand side of a condition must be a field name", n[1])
-    (field, op, n[2])
+    (field, op, n[2], newSeq[NimNode]())
   of nnkCall, nnkCommand:
     # `field like pattern` is parsed as a command call: `Command(field,
     # Command(like, pattern))`.
@@ -288,7 +296,41 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       if pattern.kind == nnkInfix and pattern[0].eqIdent("or"):
         error("ydbsql: `or` is not supported - use `and` or separate queries",
               pattern)
-      return (fieldPath(n[0]), coLike, pattern)
+      return (fieldPath(n[0]), coLike, pattern, newSeq[NimNode]())
+
+    # Spatial predicates on a GeoPoint field:
+    #   withinRadius(pos, center, km) / pos.withinRadius(center, km)
+    #   withinSquare(pos, center, km) / pos.withinSquare(center, km)
+    #   withinBox(pos, box)           / pos.withinBox(box)
+    let spatialOps = ["withinRadius", "withinSquare", "withinBox"]
+    var spatialName = ""
+    var operand: NimNode = nil
+    var args: seq[NimNode]
+    if n[0].kind == nnkDotExpr and n[0].len == 2 and
+       n[0][1].kind in {nnkIdent, nnkSym} and n[0][1].strVal in spatialOps:
+      spatialName = n[0][1].strVal
+      operand = n[0][0]
+      for i in 1 ..< n.len: args.add n[i]
+    elif n[0].kind in {nnkIdent, nnkSym} and n[0].strVal in spatialOps:
+      spatialName = n[0].strVal
+      if n.len < 2:
+        error("ydbsql: `" & spatialName & "` expects a field", n)
+      operand = n[1]
+      for i in 2 ..< n.len: args.add n[i]
+    if spatialName.len > 0:
+      let path = fieldPath(operand)
+      if path.len == 0:
+        error("ydbsql: `" & spatialName & "` expects a GeoPoint field", n)
+      if spatialName == "withinBox":
+        if args.len != 1:
+          error("ydbsql: `withinBox` expects a GeoBox", n)
+        return (path, coWithinBox, args[0], newSeq[NimNode]())
+      if args.len != 2:
+        error("ydbsql: `" & spatialName & "` expects center and radius", n)
+      let op = if spatialName == "withinRadius": coWithinRadius
+               else: coWithinSquare
+      return (path, op, args[0], @[args[1]])
+
     var opName, field, value: NimNode
     if n[0].kind == nnkDotExpr:
       (opName, field, value) = (n[0][1], n[0][0], n[1])
@@ -305,7 +347,7 @@ proc unpackCond(n: NimNode): tuple[field: string, op: CompareOp, value: NimNode]
       of "endsWith": coEndsWith
       of "like": coLike
       else: error("ydbsql: unsupported operator '" & opName.strVal & "'", n)
-    (path, op, value)
+    (path, op, value, newSeq[NimNode]())
   else:
     error("ydbsql: unsupported condition", n)
 
@@ -339,6 +381,9 @@ proc opIdent(op: CompareOp): NimNode =
   of coContains: bindSym"coContains"
   of coEndsWith: bindSym"coEndsWith"
   of coLike: bindSym"coLike"
+  of coWithinRadius: bindSym"coWithinRadius"
+  of coWithinSquare: bindSym"coWithinSquare"
+  of coWithinBox: bindSym"coWithinBox"
 
 proc lambdaOf(returnType: NimNode, params: openArray[NimNode],
               body: NimNode): NimNode =
@@ -362,8 +407,8 @@ proc cmpLambda(T, cmpBody: NimNode): NimNode =
            [newIdentDefs(ident"a", T), newIdentDefs(ident"b", T)],
            newStmtList(cmpBody))
 
-proc testExpression(op: CompareOp, row, value: NimNode, field: string):
-    NimNode =
+proc testExpression(op: CompareOp, row, value: NimNode, field: string;
+                    extra: seq[NimNode] = @[]): NimNode =
   ## `row.field <op> value`, type checked by the compiler.
   ##
   ## The comparisons go through `fieldEquals` & co, so that a `seq` field is
@@ -374,6 +419,12 @@ proc testExpression(op: CompareOp, row, value: NimNode, field: string):
   of coContains: newCall(bindSym"fieldContains", access, value)
   of coEndsWith: newCall(bindSym"fieldEndsWith", access, value)
   of coLike: newCall(bindSym"fieldLike", access, value)
+  of coWithinRadius:
+    newCall(bindSym"withinRadius", access, value, extra[0])
+  of coWithinSquare:
+    newCall(bindSym"withinSquare", access, value, extra[0])
+  of coWithinBox:
+    newCall(bindSym"withinBox", access, value)
   of coEq: newCall(bindSym"fieldEquals", access, value)
   of coNe: newCall(bindSym"fieldNotEquals", access, value)
   else:
@@ -456,24 +507,37 @@ proc toDnf(n: NimNode): seq[seq[NimNode]] =
   else:
     result.add @[m]
 
-proc conditionStmt(T, altSym: NimNode, field: string, op: CompareOp,
-                   valueExpr: NimNode): NimNode =
+proc conditionStmt(T, altSym: NimNode, c: CondSpec): NimNode =
   ## `block: let v = valueExpr; alt.add Condition[T](...)` - one predicate.
-  let fieldLit = newLit(field)
-  let opNode = opIdent(op)
+  let fieldLit = newLit(c.field)
+  let opNode = opIdent(c.op)
   let valueSym = genSym(nskLet, "queryValue")
-  let test = testLambda(T, testExpression(op, ident"row", valueSym, field))
+  var extraSyms: seq[NimNode]
+  var bindings = newStmtList()
+  let valueExprNode = c.value
+  bindings.add quote do:
+    let `valueSym` = `valueExprNode`
+  for i, e in c.extra:
+    let extraSym = genSym(nskLet, "queryArg" & $i)
+    extraSyms.add extraSym
+    let extraExprNode = e
+    bindings.add quote do:
+      let `extraSym` = `extraExprNode`
+  let test = testLambda(T, testExpression(c.op, ident"row", valueSym,
+                                          c.field, extraSyms))
+  let valueExpr =
+    if c.op in {coWithinRadius, coWithinSquare, coWithinBox}: newLit("")
+    else: newCall(bindSym"conditionValue", opNode, valueSym)
   result = quote do:
     block:
-      let `valueSym` = `valueExpr`
+      `bindings`
       `altSym`.add Condition[`T`](
         field: `fieldLit`,
         op: `opNode`,
-        value: conditionValue(`opNode`, `valueSym`),
+        value: `valueExpr`,
         test: `test`)
 
-proc groupStmt(T: NimNode; alts: seq[seq[tuple[field: string, op: CompareOp,
-                                               value: NimNode]]]): NimNode =
+proc groupStmt(T: NimNode; alts: seq[seq[CondSpec]]): NimNode =
   ## Code that builds a `WhereGroup[T]` from the DNF of one `where` call.
   let groupSym = genSym(nskVar, "group")
   var body = newStmtList()
@@ -481,7 +545,7 @@ proc groupStmt(T: NimNode; alts: seq[seq[tuple[field: string, op: CompareOp,
     let altSym = genSym(nskVar, "alt")
     var conds = newStmtList()
     for c in alt:
-      conds.add conditionStmt(T, altSym, c.field, c.op, c.value)
+      conds.add conditionStmt(T, altSym, c)
     body.add quote do:
       block:
         var `altSym`: seq[Condition[`T`]]
@@ -505,7 +569,7 @@ func rowMatches*[T](group: WhereGroup[T], row: T): bool =
   false
 
 proc conditionAlts(conds: NimNode, s: NimNode, op: string):
-    seq[seq[tuple[field: string, op: CompareOp, value: NimNode]]] =
+    seq[seq[CondSpec]] =
   ## Parses the conditions of a `where` / `having` call into DNF.
   if conds.len == 0:
     error("ydbsql: `" & op & "` expects a condition", s)
@@ -519,7 +583,7 @@ proc conditionAlts(conds: NimNode, s: NimNode, op: string):
   if andNode.isNil:
     error("ydbsql: `" & op & "` expects a condition", s)
   for alt in toDnf(andNode):
-    var one: seq[tuple[field: string, op: CompareOp, value: NimNode]]
+    var one: seq[CondSpec]
     for part in alt:
       one.add unpackCond(part)
     result.add one
@@ -1836,9 +1900,9 @@ macro sql*(T: typedesc, query: static string): untyped =
   # the text form: values are converted to the field type (`toFieldValue`), so a
   # value that does not fit the field is a compile error, and a `LIKE` pattern
   # stays a string
-  var alts: seq[seq[tuple[field: string, op: CompareOp, value: NimNode]]]
+  var alts: seq[seq[CondSpec]]
   for alt in parsed.alternatives:
-    var one: seq[tuple[field: string, op: CompareOp, value: NimNode]]
+    var one: seq[CondSpec]
     for c in alt:
       let lit = newLit(c.value)
       let valueExpr =
@@ -1847,7 +1911,8 @@ macro sql*(T: typedesc, query: static string): untyped =
           newCall(bindSym"toFieldValue",
                   accessChain(newCall(ident"default", rowType), c.field),
                   lit)
-      one.add (c.field, c.op, valueExpr)
+      one.add (field: c.field, op: c.op, value: valueExpr,
+               extra: newSeq[NimNode]())
     alts.add one
   if alts.len > 0:
     let group = groupStmt(rowType, alts)

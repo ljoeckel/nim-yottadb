@@ -280,7 +280,46 @@ the matches, its `orderBy` sorts the matches of each left row, and its
 
 The keys are compared as the canonical text that the index stores
 (`indexValueOf`), so an `int` field and a `string` field can be joined when their
-texts are equal. A single `{.REF.}` field joins by the id stored in its owning
+texts are equal.
+
+## Geospatial queries
+
+`GeoPoint` (from `ydbgeo`, re-exported by `yottadb`) is a plain object with
+`lat` and `lon` floats. It serializes inline as a nested object field:
+
+```nim
+type City = object
+  id {.ID.}: string
+  name {.INDEX: "id".}: string
+  pos: GeoPoint
+```
+
+`where` accepts spatial predicates on a `GeoPoint` field:
+
+```nim
+let center = initGeoPoint(50.1106, 8.6822)   # Frankfurt
+let box = initGeoBox(49.9, 50.2, 8.0, 8.8)
+
+for c in select(City).where(withinRadius(pos, center, 50.0)):
+  echo c.name, " ", distanceKm(c.pos, center)
+
+for c in select(City).where(withinSquare(pos, center, 50.0)):
+  echo c.name
+
+for c in select(City).where(withinBox(pos, box)):
+  echo c.name
+```
+
+`withinRadius` and `withinSquare` also support method syntax
+(`pos.withinRadius(center, 50.0)`). Distances are great-circle distances in
+kilometers (`distanceKm`, `distanceMeters`, `distanceSquaredKm`);
+`boundingBox(center, radiusKm)` returns the `GeoBox` containing a radius.
+Spatial predicates are not index-backed, so combine them with an indexed
+predicate to narrow the candidate set:
+
+```nim
+select(City).where(iso3 == "DEU" and withinRadius(pos, center, 100.0))
+``` A single `{.REF.}` field joins by the id stored in its owning
 record, so a reference can be joined to the referenced type's `{.ID.}` field
 without resolving the referenced object first.
 

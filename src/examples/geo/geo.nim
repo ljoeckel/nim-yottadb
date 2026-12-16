@@ -12,8 +12,7 @@ type
         iso3: string
         poi_name {.INDEX: "id".}: string
         category: string
-        latitude: float
-        longitude: float
+        pos: GeoPoint
 
     City = object
         id {.ID.} : string
@@ -22,8 +21,7 @@ type
         #id: string
         #iso3 {.ID, INDEX: "id".}: string
         #city {.ID, INDEX: "id".}: string
-        lat: float
-        lng: float
+        pos: GeoPoint
         population: int
         city_ascii: string
         country: string
@@ -67,8 +65,7 @@ proc setupCities() =
         let city = City(
             city: rows[0],
             city_ascii: rows[1],
-            lat: getFloat(rows[2]),
-            lng: getFloat(rows[3]),
+            pos: initGeoPoint(getFloat(rows[2]), getFloat(rows[3])),
             country: rows[4],
             iso2: rows[5],
             iso3: rows[6],
@@ -103,8 +100,7 @@ proc setupPoi() =
             city: rows[2],
             poi_name: rows[3],
             category: rows[4],
-            latitude: getFloat(rows[5]),
-            longitude: getFloat(rows[6]),
+            pos: initGeoPoint(getFloat(rows[5]), getFloat(rows[6])),
         )  
 
         #let id = @[poi.id]
@@ -232,8 +228,13 @@ if isMainModule:
     for (city, poi) in select(City).where(city == "Frankfurt").join(POI, city.poi == poi.id):
         echo poi
 
-    for (city, poi) in select(City).join(POI, city.poi == poi.id):
-        echo city.city, " ", poi.poi_name
+    #for (city, poi) in select(City).join(POI, city.poi == poi.id):
+    #    echo city.city, " ", poi.poi_name
 
-    for (c, p) in select(City).join(POI, c.poi == p.id):
-        echo c.city, " ", p.poi_name
+    #for (c, p) in select(City).join(POI, c.poi == p.id):
+    #    echo c.city, " ", p.poi_name
+
+    let frankfurt = initGeoPoint(50.1106, 8.6822)
+    for c in select(City).where(iso3 == "DEU" and withinRadius(pos, frankfurt, 50.0))
+                       .orderBy(city).limit(50):
+        echo c.city, " ", distanceKm(c.pos, frankfurt)

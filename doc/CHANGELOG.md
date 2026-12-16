@@ -105,6 +105,11 @@
   - Joins on a single `{.REF.}` field compare the stored reference id, and a
     join whose right field is the type's single `{.ID.}` field does a direct
     record lookup instead of a full scan per left row.
+  - Geospatial support: `GeoPoint` with `distanceKm`, `distanceMeters`,
+    `distanceSquaredKm`, `boundingBox`, `withinRadius`, `withinSquare` and
+    `withinBox`; `where` accepts `withinRadius(pos, center, km)`,
+    `withinSquare(pos, center, km)` and `withinBox(pos, box)` on `GeoPoint`
+    fields.
   - `groupBy` with aggregation: `select(City, keyDepth = 2).groupBy(iso3,
     sum(population))` returns a `seq` of named tuples with the group keys and
     the aggregates, sorted by the keys. Aggregates: `sum`, `min`, `max`,
