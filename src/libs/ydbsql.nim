@@ -1155,32 +1155,88 @@ proc isSelectQuery(n: NimNode): bool =
   let t = n.getTypeInst()
   t.kind == nnkBracketExpr and t.len == 2 and t[0].strVal == "Select"
 
-proc resolveJoinOperand(n: NimNode, leftName, rightName: string,
-                        leftFields, rightFields: seq[string]):
-    tuple[field: string, left: bool] =
-  ## Decides which side a field of the `ON` condition belongs to, and returns
-  ## the (possibly nested) field path.
+type
+  JoinOperand = tuple[field: string, left: bool]
+
+proc addJoinCandidate(cands: var seq[JoinOperand], field: string, left: bool) =
+  for c in cands:
+    if c.field == field and c.left == left: return
+  cands.add (field, left)
+
+proc topPathSegment(path: string): string =
+  let dot = path.find('.')
+  if dot < 0: path else: path[0 ..< dot]
+
+proc joinOperandCandidates(n: NimNode, leftName, rightName: string,
+                           leftFields, rightFields: seq[string]):
+    seq[JoinOperand] =
+  ## Possible `(field, side)` interpretations of one join operand. Supports
+  ## plain fields, type-qualified fields (`City.id`), nested paths
+  ## (`home.city`) and arbitrary row aliases from the enclosing loop
+  ## (`c.poi == p.id`).
   let path = fieldPath(n)
   if path.len == 0:
     error("ydbsql: `join` expects `leftField == rightField`, got " &
           n.repr, n)
   let dot = path.find('.')
-  if dot > 0:                       # `User.id` / `Order.user_id`
-    let head = path[0 ..< dot]
-    if cmpIgnoreCase(head, leftName) == 0:
-      return (path[dot + 1 .. ^1], true)
-    if cmpIgnoreCase(head, rightName) == 0:
-      return (path[dot + 1 .. ^1], false)
-  let top = if dot > 0: path[0 ..< dot] else: path
-  let inLeft = top in leftFields
-  let inRight = top in rightFields
-  if inLeft and not inRight: return (path, true)
-  if inRight and not inLeft: return (path, false)
-  if inLeft and inRight:
-    error("ydbsql: '" & top & "' is a field of both " & leftName & " and " &
-          rightName & " - qualify it, e.g. " & leftName & "." & top, n)
-  error("ydbsql: '" & top & "' is neither a field of " & leftName & " nor of " &
-        rightName, n)
+  if dot < 0:
+    if path in leftFields: addJoinCandidate(result, path, true)
+    if path in rightFields: addJoinCandidate(result, path, false)
+    return result
+  let head = path[0 ..< dot]
+  let rest = path[dot + 1 .. ^1]
+  if cmpIgnoreCase(head, leftName) == 0:
+    addJoinCandidate(result, rest, true)
+    return result
+  if cmpIgnoreCase(head, rightName) == 0:
+    addJoinCandidate(result, rest, false)
+    return result
+  if head in leftFields or head in rightFields:
+    # nested field path, e.g. `home.city`
+    if head in leftFields: addJoinCandidate(result, path, true)
+    if head in rightFields: addJoinCandidate(result, path, false)
+    return result
+  # the head is a row alias rather than a field or type name: use the field
+  # after the alias (`c.poi` -> `poi`)
+  let top = topPathSegment(rest)
+  if top in leftFields: addJoinCandidate(result, rest, true)
+  if top in rightFields: addJoinCandidate(result, rest, false)
+  result
+
+proc resolveJoinOperands(a, b: NimNode, leftName, rightName: string,
+                         leftFields, rightFields: seq[string]):
+    tuple[leftField: string, rightField: string] =
+  let aCands = joinOperandCandidates(a, leftName, rightName,
+                                     leftFields, rightFields)
+  if aCands.len == 0:
+    error("ydbsql: '" & fieldPath(a) & "' is neither a field of " & leftName &
+          " nor of " & rightName, a)
+  let bCands = joinOperandCandidates(b, leftName, rightName,
+                                     leftFields, rightFields)
+  if bCands.len == 0:
+    error("ydbsql: '" & fieldPath(b) & "' is neither a field of " & leftName &
+          " nor of " & rightName, b)
+
+  var matches: seq[tuple[leftField: string, rightField: string]] = @[]
+  for ac in aCands:
+    for bc in bCands:
+      if ac.left == bc.left: continue
+      let lf = if ac.left: ac.field else: bc.field
+      let rf = if bc.left: ac.field else: bc.field
+      var seen = false
+      for m in matches:
+        if m.leftField == lf and m.rightField == rf:
+          seen = true
+          break
+      if not seen: matches.add (lf, rf)
+  if matches.len == 0:
+    error("ydbsql: a join needs one field of " & leftName & " and one field of " &
+          rightName, a)
+  if matches.len > 1:
+    error("ydbsql: ambiguous join fields '" & fieldPath(a) & "' and '" &
+          fieldPath(b) & "' - qualify them with " & leftName & ". or " &
+          rightName & ".", a)
+  matches[0]
 
 proc joinKeyLambda(T: NimNode, path: string): NimNode =
   ## AST of `proc (row: T): string` - the canonical join key of a row.
@@ -1214,15 +1270,8 @@ proc buildJoin(s, inner, on: NimNode, kind: JoinKind): NimNode =
   if leftFields.len == 0 or rightFields.len == 0:
     error("ydbsql: `join` works on object types", on)
 
-  let (aField, aLeft) = resolveJoinOperand(on[1], leftName, rightName,
-                                           leftFields, rightFields)
-  let (bField, bLeft) = resolveJoinOperand(on[2], leftName, rightName,
-                                           leftFields, rightFields)
-  if aLeft == bLeft:
-    error("ydbsql: a join needs one field of " & leftName & " and one field of " &
-          rightName, on)
-  let leftField = if aLeft: aField else: bField
-  let rightField = if aLeft: bField else: aField
+  let (leftField, rightField) = resolveJoinOperands(
+    on[1], on[2], leftName, rightName, leftFields, rightFields)
 
   let leftIsRef = not leftField.contains('.') and
                   fieldHasPragma(leftArg, leftField, "REF") and

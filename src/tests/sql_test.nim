@@ -504,6 +504,12 @@ proc testJoinRef() =
     pairs.add c.name & "/" & p.name
   assert pairs == @["Alpha/Ten", "Beta/Eleven"]
 
+  # arbitrary loop variable names work as qualifiers too
+  pairs = @[]
+  for (c, p) in select(JoinCity).join(JoinPoi, c.poi == p.id):
+    pairs.add c.name & "/" & p.name
+  assert pairs == @["Alpha/Ten", "Beta/Eleven"]
+
   # filters on either side still apply
   pairs = @[]
   for (c, p) in select(JoinCity).join(select(JoinPoi).where(name == "Ten"),

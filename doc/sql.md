@@ -189,7 +189,9 @@ There is no `ORDER BY <aggregate>` in the query DSL; sort the result in Nim.
 
 ## Joins
 
-Two tables are joined on one field each:
+Two tables are joined on one field each. Fields may be unqualified, qualified by
+type name (`User.id == Order.customerId`), or qualified by the loop variables
+(`u.id == o.customerId`):
 
 ```nim
 for (u, o) in select(User).join(Order, id == customerId):

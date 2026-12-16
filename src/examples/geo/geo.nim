@@ -235,3 +235,5 @@ if isMainModule:
     for (city, poi) in select(City).join(POI, city.poi == poi.id):
         echo city.city, " ", poi.poi_name
 
+    for (c, p) in select(City).join(POI, c.poi == p.id):
+        echo c.city, " ", p.poi_name
