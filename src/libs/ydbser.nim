@@ -8,8 +8,10 @@ proc deleteObject*[T](subs: seq[string], globalName: string = $typeof(T));
 proc deleteObject*[T: object](o: T, globalName: string = $typeof(T));
 proc saveObject*[T: object](subs: seq[string]; o: T, globalName: string = $typeof(T));
 proc saveObject*[T: object](o: T, globalName: string = $typeof(T));
-proc loadObject*[T](subs: seq[string], globalName: string = $typeof(T)): T;
-proc tryLoadObject*[T](subs: seq[string], globalName: string = $typeof(T)): Option[T];
+proc loadObject*[T](subs: seq[string], globalName: string = $typeof(T),
+                    lazy: bool = true): T;
+proc tryLoadObject*[T](subs: seq[string], globalName: string = $typeof(T),
+                       lazy: bool = true): Option[T];
 
 
 
@@ -27,21 +29,21 @@ proc store[T](global: string, subs: seq[string], k: string; o: T);
 proc storeRef[T](global: string, subs: seq[string], k: string; x: seq[T]);
 proc storeRef[T: object](global: string, subs: seq[string], k: string; x: T);
 
-proc load(global: string, subs: seq[string], k: string; x: var bool);
-proc load(global: string, subs: seq[string], k: string; x: var char);
-proc load(global: string, subs: seq[string], k: string; x: var string);
-proc load[T: var SomeNumber](global: string, subs: seq[string], k: string; x: var T);
-proc load[T: enum](global: string, subs: seq[string], k: string; x: var T);
-proc load[T](global: string, subs: seq[string], k: string; x: var set[T]);
-proc load[S, T](global: string, subs: seq[string], k: string; x: var array[S, T]);
-proc load[T: var SomeSet](global: string, subs: seq[string], k: string; x: var T );
-proc load[T](global: string, subs: seq[string], k: string; x: var seq[T] );
-proc load[K, V](global: string, subs: seq[string], kv: string; o: var (Table[K, V]|OrderedTable[K, V]));
-proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]);
-proc load[T](global: string, subs: seq[string], k: string; o: var T);
-proc load[T: var object](gbl: string, subs: seq[string]; o: var T);
-proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]);
-proc loadRef[T: object](global: string, subs: seq[string], k: string; x: var T);
+proc load(global: string, subs: seq[string], k: string; x: var bool; lazy: bool = true);
+proc load(global: string, subs: seq[string], k: string; x: var char; lazy: bool = true);
+proc load(global: string, subs: seq[string], k: string; x: var string; lazy: bool = true);
+proc load[T: var SomeNumber](global: string, subs: seq[string], k: string; x: var T; lazy: bool = true);
+proc load[T: enum](global: string, subs: seq[string], k: string; x: var T; lazy: bool = true);
+proc load[T](global: string, subs: seq[string], k: string; x: var set[T]; lazy: bool = true);
+proc load[S, T](global: string, subs: seq[string], k: string; x: var array[S, T]; lazy: bool = true);
+proc load[T: var SomeSet](global: string, subs: seq[string], k: string; x: var T ; lazy: bool = true);
+proc load[T](global: string, subs: seq[string], k: string; x: var seq[T]; lazy: bool = true);
+proc load[K, V](global: string, subs: seq[string], kv: string; o: var (Table[K, V]|OrderedTable[K, V]); lazy: bool = true);
+proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]; lazy: bool = true);
+proc load[T](global: string, subs: seq[string], k: string; o: var T; lazy: bool = true);
+proc load[T: var object](gbl: string, subs: seq[string]; o: var T; lazy: bool = true);
+proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]; lazy: bool = true);
+proc loadRef[T: object](global: string, subs: seq[string], k: string; x: var T; lazy: bool = true);
 
 proc delete(global: string, subs: seq[string], k: string; x: bool);
 proc delete(global: string, subs: seq[string], k: string; x: char);
@@ -132,6 +134,20 @@ template REF*() {.pragma.}
 ## ids back to objects and raises `YdbError` when a referenced record is
 ## missing. Deleting the owning record removes only the stored ids, never the
 ## referenced records.
+
+template LAZY*() {.pragma.}
+## Marks a `{.REF.}` field to be deserialized only when eager loading is
+## requested. `loadObject(T, ..., lazy = true)` leaves lazy fields at their
+## defaults; `loadObject(T, ..., lazy = false)` resolves them too:
+##
+## .. code-block:: nim
+##   type
+##     City = object
+##       id {.ID.}: string
+##       poi {.REF, LAZY.}: POI
+##
+##   let city = loadObject[City](@["C1"])              # ^POI is not loaded yet
+##   let full = loadObject[City](@["C1"], lazy = false) # resolves ^POI now
 
 type
   IndexEntry = object
@@ -498,7 +514,7 @@ proc storeRef[T: object](global: string, subs: seq[string], k: string; x: T) =
   deleteNode(global, subscpy, YDB_DEL_TREE)   # no stale value/children
   saveInYdb(global, subs, k, id)
 
-proc loadReferenced[T](id: string): T =
+proc loadReferenced[T](id: string; lazy: bool = true): T =
   ## Load the record `^<Type>(<id>)`; unlike `loadObject` a missing record is
   ## an error - a reference pointing at nothing is a data defect.
   let gbl = "^" & $typeof(T)
@@ -506,9 +522,10 @@ proc loadReferenced[T](id: string): T =
     raise newException(YdbError,
       "ydbser: referenced " & $typeof(T) & " '" & id & "' does not exist in " &
       gbl)
-  load(gbl, @[id], result)
+  load(gbl, @[id], result, lazy)
 
-proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]) =
+proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T];
+                lazy: bool = true) =
   ## Resolve the ids stored by `storeRef` back to the referenced records.
   x.setLen(0)
   var subscripts = @subs
@@ -519,38 +536,62 @@ proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]) =
   while ydb_subscript_next(key, sub) == YDB_OK:
     let id = ydb_get(key)
     if id.len == 0: continue
-    x.add loadReferenced[T](id)
+    x.add loadReferenced[T](id, lazy)
 
-proc loadRef[T: object](global: string, subs: seq[string], k: string; x: var T) =
+proc loadRef[T: object](global: string, subs: seq[string], k: string; x: var T;
+                        lazy: bool = true) =
   ## Resolve the id stored by `storeRef` back to the referenced record.
   let id = loadFromYdb(global, subs, k)
   if id.len == 0:
     x = default(T)
   else:
-    x = loadReferenced[T](id)
-  
+    x = loadReferenced[T](id, lazy)
 
-
+template loadField(global: string; subs: seq[string]; fn: string;
+                   fv: untyped; lazy: bool) =
+  ## Load one field of an object; `{.REF, LAZY.}` fields are skipped in lazy
+  ## mode and resolved when `lazy = false`.
+  when fv.hasCustomPragma(REF):
+    when fv.hasCustomPragma(LAZY):
+      if not lazy:
+        when fv is seq:
+          loadRef(global, subs, fn, fv, lazy)
+        elif fv is object:
+          loadRef(global, subs, fn, fv, lazy)
+        else:
+          {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
+    elif fv is seq:
+      loadRef(global, subs, fn, fv, lazy)
+    elif fv is object:
+      loadRef(global, subs, fn, fv, lazy)
+    else:
+      {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
+  else:
+    load(global, subs, fn, fv, lazy)
 #-----------------------------
 # Object Deserialisation
 #-----------------------------
 
 # BOOL
-proc load(global: string, subs: seq[string], k: string; x: var bool) =
+proc load(global: string, subs: seq[string], k: string; x: var bool;
+          lazy: bool = true) =
   let value = loadFromYdb(global, subs, k)
   if value == "true": x = true else: x = false
 
 # CHAR
-proc load(global: string, subs: seq[string], k: string; x: var char) =
+proc load(global: string, subs: seq[string], k: string; x: var char;
+          lazy: bool = true) =
   let value = loadFromYdb(global, subs, k)
   if value.len > 0: x = value[0]
 
 # STRING
-proc load(global: string, subs: seq[string], k: string; x: var string) =
+proc load(global: string, subs: seq[string], k: string; x: var string;
+          lazy: bool = true) =
   x = loadFromYdb(global, subs, k)
 
 # SOME NUMBER
-proc load[T: var SomeNumber](global: string, subs: seq[string], k: string; x: var T) =
+proc load[T: var SomeNumber](global: string, subs: seq[string], k: string;
+                              x: var T; lazy: bool = true) =
   let s = loadFromYdb(global, subs, k)
   when T is SomeInteger:
     if s.len == 0:
@@ -564,7 +605,8 @@ proc load[T: var SomeNumber](global: string, subs: seq[string], k: string; x: va
       x = parseFloat(s).T
 
 # ENUM
-proc load[T: enum](global: string, subs: seq[string], k: string; x: var T) =
+proc load[T: enum](global: string, subs: seq[string], k: string; x: var T;
+                   lazy: bool = true) =
   let dbval = loadFromYdb(global, subs, k)   # a database error is not swallowed
   var value = -1
   try:
@@ -578,7 +620,8 @@ proc load[T: enum](global: string, subs: seq[string], k: string; x: var T) =
     stderr.writeLine fmt"WARN: No valid '{k}' enum value from db Global:'{global}', Subscript:'{subs}'. Using '{low(T)}' as default"
 
 # SET
-proc load[T](global: string, subs: seq[string], k: string; x: var set[T]) =
+proc load[T](global: string, subs: seq[string], k: string; x: var set[T];
+             lazy: bool = true) =
   x = {}                                     # the database is the source of truth
   var subscripts = @subs
   subscripts.add(k)
@@ -595,11 +638,13 @@ proc load[T](global: string, subs: seq[string], k: string; x: var set[T]) =
     else:
       x.incl(parseInt(value).T)
 
-proc load[S, T](global: string, subs: seq[string], k: string; x: var array[S, T]) =
+proc load[S, T](global: string, subs: seq[string], k: string;
+                x: var array[S, T]; lazy: bool = true) =
   {.error: "ydbser: array fields are not supported by store/load".}
 
 # HashSet, OrderedSet
-proc load[T: var SomeSet](global: string, subs: seq[string], k: string; x: var T ) =
+proc load[T: var SomeSet](global: string, subs: seq[string], k: string; x: var T;
+                          lazy: bool = true) =
   x.clear()
   var subscripts = @subs
   subscripts.add(k)
@@ -610,7 +655,8 @@ proc load[T: var SomeSet](global: string, subs: seq[string], k: string; x: var T
     x.incl(ydb_get(key))
 
 # seq[T] | seq[T of object]
-proc load[T](global: string, subs: seq[string], k: string; x: var seq[T] ) =
+proc load[T](global: string, subs: seq[string], k: string; x: var seq[T];
+             lazy: bool = true) =
   ## Elements are read in the order the database returns their subscripts
   ## (YottaDB sorts canonical numbers numerically, so `0 .. n-1` comes out in
   ## order).
@@ -625,7 +671,7 @@ proc load[T](global: string, subs: seq[string], k: string; x: var seq[T] ) =
       subscripts[^1] = sub
       var t: T
       for fn, fv in fieldPairs(t):
-        load(global, subscripts, fn, fv)
+        loadField(global, subscripts, fn, fv, lazy)
       x.add t
   elif T is string or T is SomeNumber or T is bool or T is enum:
     var subscripts = @subs
@@ -648,64 +694,56 @@ proc load[T](global: string, subs: seq[string], k: string; x: var seq[T] ) =
   else:
     {.error: "ydbser: seq of this element type is not supported by store/load".}
 
-proc load[K, V](global: string, subs: seq[string], kv: string; o: var (Table[K, V]|OrderedTable[K, V])) =
+proc load[K, V](global: string, subs: seq[string], kv: string;
+                o: var (Table[K, V]|OrderedTable[K, V]); lazy: bool = true) =
   {.error: "ydbser: Table fields are not supported by store/load".}
 
-proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]) =
+proc load[T](global: string, subs: seq[string], k: string; o: var Option[T];
+             lazy: bool = true) =
   let val = loadFromYdb(global, subs, k)
   if val.len > 0:
     o = some(val)
   else:
     o = none(T)
 
-proc load[T](global: string, subs: seq[string], k: string; o: var T) =
+proc load[T](global: string, subs: seq[string], k: string; o: var T;
+             lazy: bool = true) =
   ## Fallback for field types without a dedicated overload (embedded objects and
   ## tuples) - mirrors `store`: the fields live inline below `k`.
   var subscpy = subs
   subscpy.add k
   for fn, fv in fieldPairs(o):
-    when fv.hasCustomPragma(REF):
-      when fv is seq:
-        loadRef(global, subscpy, fn, fv)
-      elif fv is object:
-        loadRef(global, subscpy, fn, fv)
-      else:
-        {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
-    else:
-      load(global, subscpy, fn, fv)
+    loadField(global, subscpy, fn, fv, lazy)
 
-proc load[T: var object](gbl: string, subs: seq[string]; o: var T) =
+proc load[T: var object](gbl: string, subs: seq[string]; o: var T;
+                         lazy: bool = true) =
   for fn, fv in fieldPairs(o):
-    when fv.hasCustomPragma(REF):
-      when fv is seq:
-        loadRef(gbl, subs, fn, fv)
-      elif fv is object:
-        loadRef(gbl, subs, fn, fv)
-      else:
-        {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
-    else:
-      load(gbl, subs, fn, fv)
+    loadField(gbl, subs, fn, fv, lazy)
 
-proc loadObject*[T](subs: seq[string], globalName: string = $typeof(T)): T =
+proc loadObject*[T](subs: seq[string], globalName: string = $typeof(T),
+                    lazy: bool = true): T =
   let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
   # An empty id would address the root of the global, not a record.
   if subs.len == 0 or subs[0] == "": return T()
   # Only descend when the record has child nodes (data = 10 or 11).
   if dataNode(gbl, subs) >= 10:
-    load(gbl, subs, result)
+    load(gbl, subs, result, lazy)
 
-proc loadObject*[T](id: int, globalName: string = $typeof(T)): T =
-  loadObject[T](@[$id], globalName)
+proc loadObject*[T](id: int, globalName: string = $typeof(T),
+                    lazy: bool = true): T =
+  loadObject[T](@[$id], globalName, lazy)
   
-proc loadObject*[T](id: string, globalName: string = $typeof(T)): T =
-  loadObject[T](@[id], globalName)
+proc loadObject*[T](id: string, globalName: string = $typeof(T),
+                    lazy: bool = true): T =
+  loadObject[T](@[id], globalName, lazy)
 
-proc tryLoadObject*[T](subs: seq[string], globalName: string = $typeof(T)): Option[T] =
+proc tryLoadObject*[T](subs: seq[string], globalName: string = $typeof(T),
+                       lazy: bool = true): Option[T] =
   ## `loadObject`, but `none` when the record does not exist (or `subs` is
   ## empty). Useful for index lookups, which may point at deleted records.
   let gbl = if globalName.startsWith("^"): globalName else: "^" & globalName
   if subs.len == 0 or subs[0] == "": return none(T)
-  if dataNode(gbl, subs) >= 10: some(loadObject[T](subs, globalName)) else: none(T)
+  if dataNode(gbl, subs) >= 10: some(loadObject[T](subs, globalName, lazy)) else: none(T)
 
 
 #----------------------

@@ -161,6 +161,23 @@ writes
   `^%CityPOI("108","C1")=""`.
 - `{.REF.}` is valid on single object fields and `seq[object]` fields and
   requires the referenced type to have exactly one `{.ID.}` field.
+- Add `{.LAZY.}` next to `{.REF.}` to defer deserialization:
+
+  ```nim
+  type
+    City = object
+      id {.ID.}: string
+      poi {.REF, LAZY.}: POI
+      pois {.REF, LAZY.}: seq[POI]
+
+  let city = loadObject[City](@["C1"])                # ^POI not loaded yet
+  let full = loadObject[City](@["C1"], lazy = false)   # resolves ^POI now
+  ```
+
+  `loadObject` defaults to `lazy = true`, leaving lazy fields at their
+  defaults; pass `lazy = false` for an eager load. The flag applies recursively
+  to nested objects and referenced records, so an eager load resolves every
+  `{.REF, LAZY.}` field in the loaded graph.
 
 ### Example:
 ```nim

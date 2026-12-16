@@ -269,15 +269,18 @@ for (l, r) in j: ...
 How it runs: the left side is traversed as usual (`where`, `orderBy`,
 `limit`, `offset` of the left query apply to the left rows), and for every left
 row the right side is asked for the rows whose join field matches. That lookup
-is an index hit when the right join field has an `{.INDEX.}` pragma and a
-filtered scan of the right table otherwise, so index the right side of a join
-when the tables are large. Filters of the right query restrict the matches, its
-`orderBy` sorts the matches of each left row, and its `limit`/`offset` are
-ignored.
+is a direct record lookup when the right join field is the type's single
+`{.ID.}` field, an index hit when the right join field has an `{.INDEX.}`
+pragma, and a filtered scan of the right table otherwise, so index the right
+side of a join when the tables are large. Filters of the right query restrict
+the matches, its `orderBy` sorts the matches of each left row, and its
+`limit`/`offset` are ignored.
 
 The keys are compared as the canonical text that the index stores
 (`indexValueOf`), so an `int` field and a `string` field can be joined when their
-texts are equal.
+texts are equal. A single `{.REF.}` field joins by the id stored in its owning
+record, so a reference can be joined to the referenced type's `{.ID.}` field
+without resolving the referenced object first.
 
 ## The text form
 

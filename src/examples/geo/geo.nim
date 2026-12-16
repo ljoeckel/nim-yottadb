@@ -31,9 +31,8 @@ type
         admin_name: string
         capital: string
         pois {.REF.}: seq[POI]
-        poi {.REF.}: POI
-       
-
+        poi {.REF, LAZY.}: POI
+        
 
 
 func getFloat(s: string): float =
@@ -228,3 +227,11 @@ if isMainModule:
 
     for r in select(City).where(city = "Frankfurt"):
         echo r
+        echo loadObject[City](@[r.id], lazy = false).poi
+
+    for (city, poi) in select(City).where(city == "Frankfurt").join(POI, city.poi == poi.id):
+        echo poi
+
+    for (city, poi) in select(City).join(POI, city.poi == poi.id):
+        echo city.city, " ", poi.poi_name
+

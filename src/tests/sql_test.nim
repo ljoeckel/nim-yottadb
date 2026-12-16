@@ -363,6 +363,13 @@ type
     saleId: int
     customer_id {.INDEX: "saleId".}: int
     item: string
+  JoinPoi = object
+    id {.ID.}: int
+    name: string
+  JoinCity = object
+    id {.ID.}: string
+    name: string
+    poi {.REF.}: JoinPoi
 
 const CUSTOMERS = [(1, "Ann", "Bern"), (2, "Ben", "Zug"),
                    (3, "Cid", "Basel"), (4, "Dee", "Bern")]
@@ -483,6 +490,35 @@ proc testJoin() =
   Kill: ^Sale
   Kill: ^%SaleCUSTOMERID
 
+proc testJoinRef() =
+  Kill:
+    ^JoinCity
+    ^JoinPoi
+  saveObject(JoinCity(id: "C1", name: "Alpha", poi: JoinPoi(id: 10, name: "Ten")))
+  saveObject(JoinCity(id: "C2", name: "Beta", poi: JoinPoi(id: 11, name: "Eleven")))
+
+  # JoinCity.poi is a single {.REF.}: its join key is the stored id, and the
+  # right side (JoinPoi.id) is an {.ID.} key -> direct record lookup.
+  var pairs: seq[string]
+  for (c, p) in select(JoinCity).join(JoinPoi, JoinCity.poi == JoinPoi.id):
+    pairs.add c.name & "/" & p.name
+  assert pairs == @["Alpha/Ten", "Beta/Eleven"]
+
+  # filters on either side still apply
+  pairs = @[]
+  for (c, p) in select(JoinCity).join(select(JoinPoi).where(name == "Ten"),
+                                      JoinCity.poi == JoinPoi.id):
+    pairs.add c.name & "/" & p.name
+  assert pairs == @["Alpha/Ten"]
+  pairs = @[]
+  for (c, p) in select(JoinCity).where(name == "Beta")
+                             .join(JoinPoi, JoinCity.poi == JoinPoi.id):
+    pairs.add c.name & "/" & p.name
+  assert pairs == @["Beta/Eleven"]
+  Kill:
+    ^JoinCity
+    ^JoinPoi
+
 when isMainModule:
   suite "SQL query layer":
     test "scan": testScan()
@@ -498,3 +534,4 @@ when isMainModule:
     test "multi subscript records": testMultiSubscriptRecords()
     test "nested field paths": testNestedFields()
     test "join": testJoin()
+    test "join on ref": testJoinRef()

@@ -816,6 +816,9 @@ type
     rightField*: string   ## the join field of a right row, e.g. "user_id"
     leftKey*: JoinKey[L]  ## canonical text of `leftField`, as the index keeps it
     rightKey*: JoinKey[R]
+    leftIsRef*: bool      ## `leftField` is a single `{.REF.}` field
+    rightIsRef*: bool     ## `rightField` is a single `{.REF.}` field
+    rightIsId*: bool      ## `rightField` is the single `{.ID.}` field / key
 
   LeftJoin*[L, R] = object
     ## A left outer join, the result of `leftJoin`: every left row paired with
@@ -857,22 +860,62 @@ proc sortRows[T](rows: var seq[T], specs: seq[OrderBy[T]]) =
       result = ob.cmp(a, b)
       if result != 0: return)
 
+proc refStoredId[T](row: T, field, ownerGlobal: string): string =
+  ## The id stored for a `{.REF.}` field in the owner's record. Lets a join
+  ## compare the reference by its id without resolving the referenced object.
+  let gbl = if ownerGlobal.startsWith("^"): ownerGlobal else: "^" & ownerGlobal
+  var key = initYdbKey(gbl)
+  var idFields = 0
+  for _, value in fieldPairs(row):
+    when value.hasCustomPragma(ID):
+      inc idFields
+      key.addSub indexValueOf(value)
+  if idFields == 0:
+    raise newException(YdbError,
+      "ydbsql: joining on a {.REF.} field needs {.ID.} fields on the owner type")
+  key.addSub field
+  ydb_get(key)
+
+proc leftJoinKey[L, R](j: Join[L, R], row: L): string =
+  if j.leftIsRef:
+    refStoredId(row, j.leftField, j.left.globalName)
+  else:
+    j.leftKey(row)
+
+proc rightJoinKey[L, R](j: Join[L, R], row: R): string =
+  if j.rightIsRef:
+    refStoredId(row, j.rightField, j.right.globalName)
+  else:
+    j.rightKey(row)
+
 iterator matchesOf[L: object, R: object](j: Join[L, R], leftRow: L): R =
   ## The right rows that belong to one left row.
-  let key = j.leftKey(leftRow)
-  # ask the right side for `rightField == key`: this is an index lookup when the
-  # field has an index and a filtered scan otherwise
-  var q = j.right
-  q.limitV = NoLimit
-  q.offsetV = 0
-  q.order.setLen(0)                # applied per left row, see below
-  q.groups.add WhereGroup[R](alternatives: @[@[
-    Condition[R](field: j.rightField, op: coEq, value: key,
-                 test: proc (rightRow: R): bool =
-                   j.rightKey(rightRow) == key)]])
+  let key = leftJoinKey(j, leftRow)
   var found: seq[R]
-  for (_, rightRow) in q.records:
-    found.add rightRow
+  if j.rightIsId and j.right.keyDepth == 1 and j.right.prefix.len == 0:
+    # the join field is the right record key: one direct lookup instead of a scan
+    let candidate = tryLoadObject[R](@[key], j.right.globalName)
+    if candidate.isSome:
+      var rightRow = candidate.get()
+      var ok = true
+      for g in j.right.groups:
+        if not g.matches(rightRow):
+          ok = false
+          break
+      if ok: found.add rightRow
+  else:
+    # ask the right side for `rightField == key`: this is an index lookup when
+    # the field has an index and a filtered scan otherwise
+    var q = j.right
+    q.limitV = NoLimit
+    q.offsetV = 0
+    q.order.setLen(0)                # applied per left row, see below
+    q.groups.add WhereGroup[R](alternatives: @[@[
+      Condition[R](field: j.rightField, op: coEq, value: key,
+                   test: proc (rightRow: R): bool =
+                     rightJoinKey(j, rightRow) == key)]])
+    for (_, rightRow) in q.records:
+      found.add rightRow
   sortRows(found, j.right.order)
   for rightRow in found:
     yield rightRow
@@ -901,14 +944,14 @@ iterator items*[L: object, R: object](j: RightJoin[L, R]): (Option[L], R) =
   # traversed once instead of once per right row
   var buckets: Table[string, seq[L]]
   for (_, leftRow) in j.join.left.records:
-    buckets.mgetOrPut(j.join.leftKey(leftRow), @[]).add leftRow
+    buckets.mgetOrPut(leftJoinKey(j.join, leftRow), @[]).add leftRow
   var rights: seq[R]
   for (_, rightRow) in j.join.right.records:
     rights.add rightRow
   sortRows(rights, j.join.right.order)
   for rightRow in rights:
     var found: seq[Option[L]]
-    let key = j.join.rightKey(rightRow)
+    let key = rightJoinKey(j.join, rightRow)
     if buckets.hasKey(key):
       var lefts = buckets[key]
       sortRows(lefts, j.join.left.order)
@@ -926,7 +969,7 @@ iterator fullRows[L: object, R: object](j: FullJoin[L, R]):
   var leftKeys: HashSet[string]
   var extras: seq[R]
   for (_, leftRow) in j.join.left.records:
-    let key = j.join.leftKey(leftRow)
+    let key = leftJoinKey(j.join, leftRow)
     leftKeys.incl key
     var found: seq[R]
     for rightRow in j.join.matchesOf(leftRow):
@@ -938,7 +981,7 @@ iterator fullRows[L: object, R: object](j: FullJoin[L, R]):
       for rightRow in found:
         yield (some(leftRow), some(rightRow))
   for (_, rightRow) in j.join.right.records:
-    if not leftKeys.contains(j.join.rightKey(rightRow)):
+    if not leftKeys.contains(rightJoinKey(j.join, rightRow)):
       extras.add rightRow
   sortRows(extras, j.join.right.order)
   for rightRow in extras:
@@ -1032,6 +1075,73 @@ proc objectFieldNames(T: NimNode): seq[string] =
       for i in 0 ..< field.len - 2:      # the last child is the default value
         result.add field[i].strVal
 
+proc objectRecList(T: NimNode): NimNode =
+  ## Field list of an object type with pragmas intact, evaluated at compile
+  ## time (`getTypeImpl` strips custom pragmas).
+  var impl = T
+  if impl.kind in {nnkSym, nnkIdent}:
+    impl = impl.getImpl()
+  if impl.kind == nnkTypeDef:
+    impl = impl[2]
+  if impl.kind == nnkRefTy:
+    impl = impl[0]
+  if impl.kind == nnkObjectTy and impl.len > 2 and impl[2].kind == nnkRecList:
+    return impl[2]
+  nil
+
+proc ideNameOf(n: NimNode): string =
+  case n.kind
+  of nnkPragmaExpr: ideNameOf(n[0])
+  of nnkIdent, nnkSym: n.strVal
+  else: ""
+
+proc fieldPragmas(T: NimNode, fieldName: string): NimNode =
+  let rec = objectRecList(T)
+  if rec.isNil: return nil
+  for field in rec:
+    if field.kind != nnkIdentDefs: continue
+    for i in 0 ..< field.len - 2:
+      let n = field[i]
+      if ideNameOf(n) == fieldName:
+        if n.kind == nnkPragmaExpr: return n[1]
+        return nil
+  nil
+
+proc fieldHasPragma(T: NimNode, fieldName, pragmaName: string): bool =
+  let pragmas = fieldPragmas(T, fieldName)
+  if pragmas.isNil: return false
+  for p in pragmas:
+    if p.eqIdent(pragmaName): return true
+  false
+
+proc fieldTypeOf(T: NimNode, fieldName: string): NimNode =
+  let rec = objectRecList(T)
+  if rec.isNil: return nil
+  for field in rec:
+    if field.kind != nnkIdentDefs: continue
+    for i in 0 ..< field.len - 2:
+      if ideNameOf(field[i]) == fieldName:
+        return field[^2]
+  nil
+
+proc fieldIsSeq(T: NimNode, fieldName: string): bool =
+  let typ = fieldTypeOf(T, fieldName)
+  not typ.isNil and typ.kind == nnkBracketExpr and typ.len == 2 and
+    typ[0].kind in {nnkIdent, nnkSym} and typ[0].strVal == "seq"
+
+proc objectIdFields(T: NimNode): seq[string] =
+  let rec = objectRecList(T)
+  if rec.isNil: return @[]
+  for field in rec:
+    if field.kind != nnkIdentDefs: continue
+    for i in 0 ..< field.len - 2:
+      let n = field[i]
+      if n.kind == nnkPragmaExpr:
+        for p in n[1]:
+          if p.eqIdent("ID"):
+            result.add ideNameOf(n)
+            break
+
 proc joinSideType(n: NimNode, argName: string): NimNode =
   ## The row type of a `select(T)` query or of a type (`T`).
   let t = n.getTypeInst()
@@ -1114,8 +1224,22 @@ proc buildJoin(s, inner, on: NimNode, kind: JoinKind): NimNode =
   let leftField = if aLeft: aField else: bField
   let rightField = if aLeft: bField else: aField
 
+  let leftIsRef = not leftField.contains('.') and
+                  fieldHasPragma(leftArg, leftField, "REF") and
+                  not fieldIsSeq(leftArg, leftField)
+  let rightIsRef = not rightField.contains('.') and
+                   fieldHasPragma(rightArg, rightField, "REF") and
+                   not fieldIsSeq(rightArg, rightField)
+  let rightIdFields = objectIdFields(rightArg)
+  let rightIsId = not rightField.contains('.') and
+                  rightIdFields.len == 1 and rightIdFields[0] == rightField and
+                  not fieldIsSeq(rightArg, rightField)
+
   let leftLit = newLit(leftField)
   let rightLit = newLit(rightField)
+  let leftRefLit = newLit(leftIsRef)
+  let rightRefLit = newLit(rightIsRef)
+  let rightIdLit = newLit(rightIsId)
   let leftKey = joinKeyLambda(leftArg, leftField)
   let rightKey = joinKeyLambda(rightArg, rightField)
   let leftExpr = if isSelectQuery(s): s else: newCall(ident"select", s)
@@ -1126,7 +1250,10 @@ proc buildJoin(s, inner, on: NimNode, kind: JoinKind): NimNode =
                                 leftField: `leftLit`,
                                 rightField: `rightLit`,
                                 leftKey: `leftKey`,
-                                rightKey: `rightKey`)
+                                rightKey: `rightKey`,
+                                leftIsRef: `leftRefLit`,
+                                rightIsRef: `rightRefLit`,
+                                rightIsId: `rightIdLit`)
   case kind
   of jkInner:
     result = innerJoin

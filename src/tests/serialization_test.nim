@@ -75,6 +75,12 @@ type
     id {.ID.}: string
     poi {.REF, INDEX: "id".}: PoiRec
 
+  LazyCity = object
+    id {.ID.}: string
+    name: string
+    poi {.REF, LAZY.}: PoiRec
+    pois {.REF, LAZY.}: seq[PoiRec]
+
 
 proc createData(kb: int): string =
   # create a binary string
@@ -348,6 +354,50 @@ proc testSingleRef() =
   deleteObject(town)
   assert 0 == Data ^%TownSingleRefPOI("42", "T1")
 
+proc testLazyRef() =
+  ## `{.REF, LAZY.}` fields are skipped by default (`lazy = true`) and loaded
+  ## when the caller requests an eager load (`lazy = false`).
+  Kill:
+    ^LazyCity
+    ^%LazyCityPOI
+    ^%LazyCityPOIS
+    ^PoiRec
+    ^%PoiRecPOINAME
+
+  var city = LazyCity(id: "L1", name: "Zug",
+                      poi: PoiRec(id: 50, poi_name: "See"),
+                      pois: @[PoiRec(id: 51, poi_name: "Altstadt")])
+  saveObject(city)
+  assert 10 == Data ^PoiRec("50")
+  assert 10 == Data ^PoiRec("51")
+  assert "50" == Get ^LazyCity("L1", "poi")
+
+  # default lazy load does not resolve the lazy references
+  let loaded = loadObject[LazyCity](@["L1"])
+  assert loaded.id == "L1" and loaded.name == "Zug"
+  assert loaded.poi.id == 0 and loaded.pois.len == 0
+
+  # eager load resolves them
+  let eager = loadObject[LazyCity](@["L1"], lazy = false)
+  assert eager.poi.id == 50 and eager.poi.poi_name == "See"
+  assert eager.pois.len == 1
+  assert eager.pois[0].id == 51
+  assert eager.pois[0].poi_name == "Altstadt"
+
+  # the flag also works together with a custom global name
+  saveObject(city, "^LazyCities")
+  let customLazy = loadObject[LazyCity](@["L1"], "^LazyCities")
+  assert customLazy.poi.id == 0
+  let custom = loadObject[LazyCity](@["L1"], "^LazyCities", lazy = false)
+  assert custom.poi.id == 50
+
+  # a missing referenced record only fails on an eager load
+  deleteObject[PoiRec](50)
+  let afterDelete = loadObject[LazyCity](@["L1"])
+  assert afterDelete.poi.id == 0
+  expect YdbError:
+    discard loadObject[LazyCity](@["L1"], lazy = false)
+
 when isMainModule:
   suite "Object Serialization Tests":
     test "composition serialization": testCompositionSerialization()
@@ -357,3 +407,4 @@ when isMainModule:
     test "index maintenance": testIndexMaintenance()
     test "id and ref": testIdAndRef()
     test "single ref": testSingleRef()
+    test "lazy ref": testLazyRef()

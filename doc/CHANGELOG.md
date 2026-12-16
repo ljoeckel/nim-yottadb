@@ -102,6 +102,9 @@
     otherwise the table is scanned.
   - SQL spelling `field = value` is accepted as `==` (Nim parses it as a named
     argument; the macro rewrites it) where Nim allows it.
+  - Joins on a single `{.REF.}` field compare the stored reference id, and a
+    join whose right field is the type's single `{.ID.}` field does a direct
+    record lookup instead of a full scan per left row.
   - `groupBy` with aggregation: `select(City, keyDepth = 2).groupBy(iso3,
     sum(population))` returns a `seq` of named tuples with the group keys and
     the aggregates, sorted by the keys. Aggregates: `sum`, `min`, `max`,
@@ -131,7 +134,8 @@
   (`^POI("107", ...)`, cascade). Loading resolves the references and raises
   `YdbError` for a missing referenced record; deleting the owner never deletes
   the referenced records. An `{.INDEX.}` on a `{.REF.}` field indexes the ids
-  without loading them.
+  without loading them. `{.REF, LAZY.}` fields are skipped by `loadObject` by
+  default (`lazy = true`); pass `lazy = false` to load them eagerly.
 - **A record is now one MUMPS tree.** Embedded objects, tuples and
   `seq[object]` elements are stored *inline* below their field name
   (`^Customer(1,"profile","customerType")="1"`) instead of in a global per type
