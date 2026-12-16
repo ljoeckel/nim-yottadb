@@ -108,7 +108,8 @@
     `avg`/`mean`, `count()`, optionally renamed with `name = agg(field)`.
     Without an aggregate `groupBy(key)` returns the distinct key values. The
     aggregation consumes the query result, so `where`/`orderBy`/`limit` filter
-    its input.
+    its input. A `having` on the `groupBy` result filters aggregated rows by
+    their aliases (`groupBy(city, cnt = count()).having(cnt > 1)`).
 - Index entries now store the **record key** instead of the id field value:
   `^<Table><FIELD>(value, record subscripts...)`. This is what makes an index
   hit loadable for multi subscript records (`saveObject(@[country, city], o)`),
@@ -124,12 +125,13 @@
 - New `{.ID.}` and `{.REF.}` pragmas. `{.ID.}` marks the primary key field of a
   type, so `saveObject(o)` and `deleteObject(o)` derive the record key from it
   (several `{.ID.}` fields form a composite key). A `{.REF.}` field on a
-  `seq[object]` stores only the ids of its elements
-  (`^City("C1","pois",0)="107"`) and saves the elements in the global of
-  their own type (`^POI("107", ...)`, cascade). Loading resolves the
-  references and raises `YdbError` for a missing referenced record; deleting
-  the owner never deletes the referenced records. An `{.INDEX.}` on a
-  `{.REF.}` field indexes the ids without loading them.
+  single object (`^City("C1","poi")="108"`) or a `seq[object]`
+  (`^City("C1","pois",0)="107"`) stores only the ids of the referenced
+  records and saves those records in the global of their own type
+  (`^POI("107", ...)`, cascade). Loading resolves the references and raises
+  `YdbError` for a missing referenced record; deleting the owner never deletes
+  the referenced records. An `{.INDEX.}` on a `{.REF.}` field indexes the ids
+  without loading them.
 - **A record is now one MUMPS tree.** Embedded objects, tuples and
   `seq[object]` elements are stored *inline* below their field name
   (`^Customer(1,"profile","customerType")="1"`) instead of in a global per type

@@ -121,17 +121,20 @@ Several `{.ID.}` fields form a composite key; their values become the
 subscripts in declaration order. The ID field must be a string, number, char
 or enum.
 
-A `seq[object]` field marked `{.REF.}` does not embed its elements. The record
-only stores the primary key of each element, while the elements themselves are
-saved in the global of their own type:
+An object field marked `{.REF.}` - either a single object or a `seq[object]` -
+does not embed its value(s). The record only stores the primary key of each
+referenced object, while the objects themselves are saved in the global of
+their own type:
 
 ```nim
 type
   City = object
     id {.ID.}: string
     pois {.REF.}: seq[POI]
+    poi {.REF.}: POI
 
-let city = City(id: "C1", pois: @[POI(id: 107, poi_name: "Bahnhof")])
+let city = City(id: "C1", pois: @[POI(id: 107, poi_name: "Bahnhof")],
+                poi: POI(id: 108, poi_name: "Dom"))
 saveObject(city)
 ```
 
@@ -140,7 +143,10 @@ writes
 ```
 ^POI("107","id")=107
 ^POI("107","poi_name")="Bahnhof"
+^POI("108","id")=108
+^POI("108","poi_name")="Dom"
 ^City("C1","pois",0)="107"
+^City("C1","poi")="108"
 ```
 
 - `saveObject` saves the referenced records too (cascade) and replaces the id
@@ -150,9 +156,11 @@ writes
   `YdbError`** when a referenced record is missing (a dangling reference).
 - `deleteObject[City]` still works when a referenced record is already gone.
 - An index on a `{.REF.}` field indexes the ids without loading the records:
-  `pois {.REF, INDEX: "id".}` gives `^%CityPOIS("107","C1")=""`.
-- `{.REF.}` is only valid on `seq[object]` fields and requires the element type
-  to have exactly one `{.ID.}` field.
+  `pois {.REF, INDEX: "id".}` gives `^%CityPOIS("107","C1")=""`, and a
+  single reference `poi {.REF, INDEX: "id".}` gives
+  `^%CityPOI("108","C1")=""`.
+- `{.REF.}` is valid on single object fields and `seq[object]` fields and
+  requires the referenced type to have exactly one `{.ID.}` field.
 
 ### Example:
 ```nim

@@ -316,6 +316,15 @@ proc rowTypeOf(s: NimNode): NimNode =
     error("ydbsql: expected a Select[T] query", s)
   t[1]
 
+proc tupleSeqItemType(s: NimNode): NimNode =
+  ## The element type of a `seq[NamedTuple]` (a `groupBy` result), or nil.
+  let t = s.getTypeInst()
+  if t.kind == nnkBracketExpr and t.len == 2 and
+     t[0].kind in {nnkIdent, nnkSym} and t[0].strVal == "seq" and
+     t[1].kind == nnkTupleTy:
+    return t[1]
+  nil
+
 proc opIdent(op: CompareOp): NimNode =
   ## The `CompareOp` symbol, bound to this module so that the generated code
   ## does not depend on what the caller imports.
@@ -484,36 +493,76 @@ proc groupStmt(T: NimNode; alts: seq[seq[tuple[field: string, op: CompareOp,
       `body`
       `groupSym`
 
-macro where*(s: typed, conds: varargs[untyped]): untyped =
-  ## Adds predicates to a query, e.g.
-  ## `where(q, age > 30 and (name == "Bob" or name == "Eve"))`.
-  ##
-  ## Conditions of one call are OR-ed / AND-ed as written, calls are AND-ed.
-  let T = rowTypeOf(s)
+func rowMatches*[T](group: WhereGroup[T], row: T): bool =
+  ## `true` when `row` matches one of the group's OR alternatives.
+  for alt in group.alternatives:
+    var ok = true
+    for cond in alt:
+      if not cond.test(row):
+        ok = false
+        break
+    if ok: return true
+  false
+
+proc conditionAlts(conds: NimNode, s: NimNode, op: string):
+    seq[seq[tuple[field: string, op: CompareOp, value: NimNode]]] =
+  ## Parses the conditions of a `where` / `having` call into DNF.
   if conds.len == 0:
-    error("ydbsql: `where` expects a condition", s)
+    error("ydbsql: `" & op & "` expects a condition", s)
 
   # all arguments of one call are AND-ed
-  var alts: seq[seq[tuple[field: string, op: CompareOp, value: NimNode]]]
   var andNode: NimNode = nil
   for c in conds:
     let one = fixNamedEq(c)
     andNode = if andNode.isNil: one
               else: newTree(nnkInfix, ident"and", andNode, one)
   if andNode.isNil:
-    error("ydbsql: `where` expects a condition", s)
+    error("ydbsql: `" & op & "` expects a condition", s)
   for alt in toDnf(andNode):
     var one: seq[tuple[field: string, op: CompareOp, value: NimNode]]
     for part in alt:
       one.add unpackCond(part)
-    alts.add one
+    result.add one
 
+macro where*(s: typed, conds: varargs[untyped]): untyped =
+  ## Adds predicates to a query, e.g.
+  ## `where(q, age > 30 and (name == "Bob" or name == "Eve"))`.
+  ##
+  ## Conditions of one call are OR-ed / AND-ed as written, calls are AND-ed.
+  let T = rowTypeOf(s)
+  let alts = conditionAlts(conds, s, "where")
   let resSym = genSym(nskVar, "res")
   let group = groupStmt(T, alts)
   result = quote do:
     block:
       var `resSym` = `s`
       `resSym`.groups.add `group`
+      `resSym`
+
+macro having*(s: typed, conds: varargs[untyped]): untyped =
+  ## Filters the result of a `groupBy`, like SQL `HAVING`:
+  ## `select(City).groupBy(city, cnt = count()).having(cnt > 1)`.
+  ##
+  ## Conditions see the group keys and aggregate aliases of the result rows;
+  ## the same boolean rules as `where` apply (`and`/`or`, chained calls
+  ## are AND-ed).
+  let elem = tupleSeqItemType(s)
+  if elem.isNil:
+    error("ydbsql: `having` expects a groupBy result", s)
+  let alts = conditionAlts(conds, s, "having")
+  let resSym = genSym(nskVar, "res")
+  let group = groupStmt(elem, alts)
+  let groupSym = genSym(nskLet, "group")
+  let rowSym = genSym(nskForVar, "row")
+  let seqTy = newTree(nnkBracketExpr, bindSym"seq", elem)
+  let matchesSym = bindSym"rowMatches"
+  result = quote do:
+    block:
+      let `groupSym` = `group`
+      var `resSym`: `seqTy`
+      for `rowSym` in `s`:
+        if `matchesSym`(`groupSym`, `rowSym`):
+          `resSym`.add `rowSym`
       `resSym`
 
 proc buildOrderBy(s, field: NimNode, descending: bool): NimNode =
@@ -1196,7 +1245,9 @@ macro groupBy*(s: typed, specs: varargs[untyped]): untyped =
   ##
   ## The result is a `seq` of named tuples, sorted by the group keys. The rows
   ## are the ones the query selects, so `where`, `orderBy`, `limit` and
-  ## `offset` apply to the input of the aggregation.
+  ## `offset` apply to the input of the aggregation. A `having` call on the
+  ## result filters the aggregated rows by their group keys and aliases
+  ## (`groupBy(city, cnt = count()).having(cnt > 1)`).
   let T = rowTypeOf(s)
 
   var keys: seq[string]

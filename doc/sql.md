@@ -177,7 +177,15 @@ rows.sort(proc (a, b: auto): int = cmp(b.total, a.total))   # import std/algorit
 for r in rows[0 .. 4]: echo r.iso3, " ", r.total
 ```
 
-There is no `having` and no `ORDER BY <aggregate>`; sort the result.
+A `having` on the `groupBy` result filters the aggregated rows by group keys
+and aggregate aliases, like SQL `HAVING`:
+
+```nim
+let rows = select(City, keyDepth = 2).groupBy(iso3, cnt = count())
+                 .having(cnt > 1)
+```
+
+There is no `ORDER BY <aggregate>` in the query DSL; sort the result in Nim.
 
 ## Joins
 

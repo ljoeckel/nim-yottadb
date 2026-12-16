@@ -188,6 +188,15 @@ proc testGroupBy() =
   # without an aggregate: the distinct key values
   assert select(Person).groupBy(city).mapIt(it.city) == @["Basel", "Bern", "Zug"]
 
+  # post-aggregation filter: `having` on the groupBy result sees the aliases
+  let many = select(Person).groupBy(city, cnt = count()).having(cnt > 2)
+  assert many.len == 1 and many[0].city == "Bern" and many[0].cnt == 3
+  let chained = select(Person).groupBy(city, n = count()).having(n > 1).having(city != "Zug")
+  assert chained.mapIt(it.city) == @["Basel", "Bern"]
+  let single = select(Person).groupBy(city, n = count())
+                       .having(n == 2 and city == "Basel")
+  assert single.len == 1 and single[0].city == "Basel"
+
 proc testOrderBy() =
   setup()
   # indexed field: the index walk is already ordered

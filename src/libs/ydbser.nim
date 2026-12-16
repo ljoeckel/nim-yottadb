@@ -25,6 +25,7 @@ proc store[K, V](global: string, subs: seq[string], kv: string; o: (Table[K, V]|
 proc store[T](global: string, subs: seq[string], k: string; o: Option[T]);
 proc store[T](global: string, subs: seq[string], k: string; o: T);
 proc storeRef[T](global: string, subs: seq[string], k: string; x: seq[T]);
+proc storeRef[T: object](global: string, subs: seq[string], k: string; x: T);
 
 proc load(global: string, subs: seq[string], k: string; x: var bool);
 proc load(global: string, subs: seq[string], k: string; x: var char);
@@ -40,6 +41,7 @@ proc load[T](global: string, subs: seq[string], k: string; o: var Option[T]);
 proc load[T](global: string, subs: seq[string], k: string; o: var T);
 proc load[T: var object](gbl: string, subs: seq[string]; o: var T);
 proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]);
+proc loadRef[T: object](global: string, subs: seq[string], k: string; x: var T);
 
 proc delete(global: string, subs: seq[string], k: string; x: bool);
 proc delete(global: string, subs: seq[string], k: string; x: char);
@@ -112,9 +114,9 @@ template ID*() {.pragma.}
 ## (subscripts in declaration order); `{.REF.}` requires exactly one.
 
 template REF*() {.pragma.}
-## Marks a `seq[object]` field that stores only the primary keys of its
-## elements in the owning record, while the elements themselves live in the
-## global of their own type:
+## Marks an object field - a single object or a `seq[object]` - that stores
+## only the primary key field(s) in the owning record, while the referenced
+## object(s) live in the global of their own type:
 ##
 ## .. code-block:: nim
 ##   type
@@ -122,12 +124,14 @@ template REF*() {.pragma.}
 ##       id {.ID.}: int
 ##     City = object
 ##       pois {.REF.}: seq[POI]
+##       poi {.REF.}: POI
 ##
-## Saving writes `^POI(<id>, ...)` for every element and
-## `^City(subs..., "pois", 0) = <id>` for the list. Loading resolves the ids
-## back to objects and raises `YdbError` when a referenced record is missing.
-## Deleting the owning record removes only the id list, never the referenced
-## records.
+## Saving writes `^POI(<id>, ...)` for every referenced object,
+## `^City(subs..., "pois", 0) = <id>` for a list element and
+## `^City(subs..., "poi") = <id>` for a single reference. Loading resolves the
+## ids back to objects and raises `YdbError` when a referenced record is
+## missing. Deleting the owning record removes only the stored ids, never the
+## referenced records.
 
 type
   IndexEntry = object
@@ -259,10 +263,13 @@ proc addIndex[T](global: string, subs: openArray[string], o: T) =
     for name, value in fieldPairs(o):
       if name == e.field:
         when value.hasCustomPragma(REF):
-          # A reference list is indexed by the referenced ids - no lookup of
-          # the referenced records is needed.
-          for elem in value:
-            addIndexEntry(e, subs, singleId(elem))
+          # References are indexed by the referenced ids - no lookup of the
+          # referenced records is needed.
+          when value is seq:
+            for elem in value:
+              addIndexEntry(e, subs, singleId(elem))
+          else:
+            addIndexEntry(e, subs, singleId(value))
         elif value is seq[string]:
           for v in value: addIndexEntry(e, subs, v)
         elif value is Option[string]:
@@ -424,8 +431,10 @@ proc store[T](global: string, subs: seq[string], k: string; o: T) =
     when fv.hasCustomPragma(REF):
       when fv is seq:
         storeRef(global, subscpy, fn, fv)
+      elif fv is object:
+        storeRef(global, subscpy, fn, fv)
       else:
-        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+        {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
     else:
       store(global, subscpy, fn, fv)
 
@@ -438,8 +447,10 @@ proc saveObject*[T: object](subs: seq[string]; o: T, globalName: string = $typeo
     when fv.hasCustomPragma(REF):
       when fv is seq:
         storeRef(gbl, subs, fn, fv)
+      elif fv is object:
+        storeRef(gbl, subs, fn, fv)
       else:
-        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+        {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
     else:
       store(gbl, subs, fn, fv)
   addIndex(gbl, subs, o)
@@ -476,6 +487,17 @@ proc storeRef[T](global: string, subs: seq[string], k: string; x: seq[T]) =
     ydb_set(nodeKey, id)
     inc idx
 
+proc storeRef[T: object](global: string, subs: seq[string], k: string; x: T) =
+  ## Store a single `{.REF.}` field: the owning record only keeps the id
+  ## (`global(subs..., k) = <id>`), the object itself is saved as a record in
+  ## the global of its own type (`^<Type>(<id>, ...)`).
+  let id = singleId(x)
+  saveObject(@[id], x)                       # cascade: ^<Type>(<id>, ...)
+  var subscpy = subs
+  subscpy.add k
+  deleteNode(global, subscpy, YDB_DEL_TREE)   # no stale value/children
+  saveInYdb(global, subs, k, id)
+
 proc loadReferenced[T](id: string): T =
   ## Load the record `^<Type>(<id>)`; unlike `loadObject` a missing record is
   ## an error - a reference pointing at nothing is a data defect.
@@ -498,6 +520,14 @@ proc loadRef[T](global: string, subs: seq[string], k: string; x: var seq[T]) =
     let id = ydb_get(key)
     if id.len == 0: continue
     x.add loadReferenced[T](id)
+
+proc loadRef[T: object](global: string, subs: seq[string], k: string; x: var T) =
+  ## Resolve the id stored by `storeRef` back to the referenced record.
+  let id = loadFromYdb(global, subs, k)
+  if id.len == 0:
+    x = default(T)
+  else:
+    x = loadReferenced[T](id)
   
 
 
@@ -637,8 +667,10 @@ proc load[T](global: string, subs: seq[string], k: string; o: var T) =
     when fv.hasCustomPragma(REF):
       when fv is seq:
         loadRef(global, subscpy, fn, fv)
+      elif fv is object:
+        loadRef(global, subscpy, fn, fv)
       else:
-        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+        {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
     else:
       load(global, subscpy, fn, fv)
 
@@ -647,8 +679,10 @@ proc load[T: var object](gbl: string, subs: seq[string]; o: var T) =
     when fv.hasCustomPragma(REF):
       when fv is seq:
         loadRef(gbl, subs, fn, fv)
+      elif fv is object:
+        loadRef(gbl, subs, fn, fv)
       else:
-        {.error: "ydbser: {.REF.} is only supported on seq[object] fields".}
+        {.error: "ydbser: {.REF.} is only supported on object and seq[object] fields".}
     else:
       load(gbl, subs, fn, fv)
 
@@ -714,7 +748,12 @@ proc delete[T](global: string, subs: seq[string], k: string; o: T) =
   var subscpy = subs
   subscpy.add k
   for fn, fv in fieldPairs(o):
-    delete(global, subscpy, fn, fv)
+    when fv.hasCustomPragma(REF):
+      var refSubs = subscpy
+      refSubs.add fn
+      deleteNode(global, refSubs, YDB_DEL_TREE)
+    else:
+      delete(global, subscpy, fn, fv)
 
 
 proc deleteObject*[T](subs: seq[string], globalName: string = $typeof(T)) =

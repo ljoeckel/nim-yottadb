@@ -31,6 +31,8 @@ type
         admin_name: string
         capital: string
         pois {.REF.}: seq[POI]
+        poi {.REF.}: POI
+       
 
 
 
@@ -75,7 +77,8 @@ proc setupCities() =
             capital: rows[8],
             population: getFloat(rows[9]).int,
             id: rows[10],
-            pois: @[poi]
+            pois: @[poi],
+            poi: poi
         )    
 
         #let id = @[city.iso3, city.city]
@@ -217,5 +220,11 @@ if isMainModule:
     #    echo r
 
     # Find city names that are used more than once
-    for r in select(City).groupBy(city, cnt = count()):
-        if r.cnt > 1: echo r
+    for r in select(City).where(iso3 = "USA").groupBy(city, cnt = count()).having(cnt > 6):
+        echo r
+
+    let rows = select(City).where(iso3 = "USA").groupBy(city, cnt = count()).having(cnt > 6)
+    echo rows
+
+    for r in select(City).where(city = "Frankfurt"):
+        echo r

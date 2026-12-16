@@ -66,6 +66,15 @@ type
     id {.ID.}: string
     pois {.REF, INDEX: "id".}: seq[PoiRec]
 
+  CitySingleRef = object
+    id {.ID.}: string
+    name: string
+    poi {.REF.}: PoiRec
+
+  TownSingleRef = object
+    id {.ID.}: string
+    poi {.REF, INDEX: "id".}: PoiRec
+
 
 proc createData(kb: int): string =
   # create a binary string
@@ -292,6 +301,53 @@ proc testIdAndRef() =
   assert 10 == Data ^PoiRec("21")       # referenced record is not deleted
 
 
+proc testSingleRef() =
+  ## A single object field marked `{.REF.}` stores only its id and cascades
+  ## the referenced record, just like a `{.REF.}` seq.
+  Kill:
+    ^CitySingleRef
+    ^TownSingleRef
+    ^%TownSingleRefPOI
+    ^PoiRec
+    ^%PoiRecPOINAME
+
+  var city = CitySingleRef(id: "S1", name: "Zug",
+                           poi: PoiRec(id: 30, poi_name: "See"))
+  saveObject(city)
+  # the referenced record lives in its own global, the owner stores only its id
+  assert 10 == Data ^PoiRec("30")
+  assert "See" == Get ^PoiRec("30", "poi_name")
+  assert "30" == Get ^CitySingleRef("S1", "poi")
+  assert 0 == Data ^CitySingleRef("S1", "poi", "poi_name")
+  assert loadObject[CitySingleRef](@["S1"]) == city
+
+  # replacing the reference updates the id and cascades the new record
+  city.poi = PoiRec(id: 31, poi_name: "Altstadt")
+  saveObject(city)
+  assert "31" == Get ^CitySingleRef("S1", "poi")
+  assert 10 == Data ^PoiRec("31")
+  assert 10 == Data ^PoiRec("30")        # old referenced record is kept
+  assert loadObject[CitySingleRef](@["S1"]).poi.poi_name == "Altstadt"
+
+  # a dangling single reference raises on load
+  deleteObject[PoiRec](31)
+  expect YdbError:
+    discard loadObject[CitySingleRef](@["S1"])
+  deleteObject(city)
+  assert 0 == Data ^CitySingleRef("S1")
+  assert 10 == Data ^PoiRec("30")        # owner delete keeps referenced record
+
+  # an index on a single `{.REF.}` field indexes the id without loading
+  var town = TownSingleRef(id: "T1", poi: PoiRec(id: 41, poi_name: "Alpha"))
+  saveObject(town)
+  assert 1 == Data ^%TownSingleRefPOI("41", "T1")
+  town.poi = PoiRec(id: 42, poi_name: "Beta")
+  saveObject(town)
+  assert 0 == Data ^%TownSingleRefPOI("41", "T1")
+  assert 1 == Data ^%TownSingleRefPOI("42", "T1")
+  deleteObject(town)
+  assert 0 == Data ^%TownSingleRefPOI("42", "T1")
+
 when isMainModule:
   suite "Object Serialization Tests":
     test "composition serialization": testCompositionSerialization()
@@ -300,3 +356,4 @@ when isMainModule:
     test "char field with a missing node": testCharEmpty()
     test "index maintenance": testIndexMaintenance()
     test "id and ref": testIdAndRef()
+    test "single ref": testSingleRef()
