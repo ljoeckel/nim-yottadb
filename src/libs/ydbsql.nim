@@ -43,6 +43,10 @@ type
     ## The comparison of a `where` predicate.
     coEq, coNe, coLt, coLe, coGt, coGe, coStartsWith, coContains, coEndsWith
     coLike          ## SQL `LIKE` pattern (`%` = any run, `_` = one character)
+    coIn            ## SQL `IN`: field equals one of a list of values
+    coNotIn         ## SQL `NOT IN`
+    coNotContains   ## negated membership (`value notin field`)
+    coBetween       ## `field between low and high`
     coWithinRadius  ## GeoPoint within a distance of a center
     coWithinSquare  ## GeoPoint within a square around a center
     coWithinBox     ## GeoPoint inside a GeoBox
@@ -159,6 +163,30 @@ func fieldContains*[T](fieldValue: seq[T], value: T): bool =
 func fieldContains*(fieldValue: string, value: string): bool =
   value in fieldValue
 
+func objectHasString[T: object](x: T, value: string): bool =
+  ## True when a string field or `seq[string]` field of `x` equals `value`.
+  for _, f in fieldPairs(x):
+    when f is string:
+      if f == value: return true
+    elif f is seq[string]:
+      for s in f:
+        if s == value: return true
+
+func fieldContains*[T: object](fieldValue: seq[T], value: string): bool =
+  ## For a sequence of objects (e.g. a `{.REF.}` list): true when any element
+  ## has a string/`seq[string]` field equal to `value`.
+  for x in fieldValue:
+    if objectHasString(x, value): return true
+
+func fieldIn*[T, C](fieldValue: T, values: C): bool =
+  ## SQL `field IN (...)`.
+  for v in values:
+    when fieldValue is seq:
+      if fieldContains(fieldValue, v): return true
+    else:
+      if fieldValue == v: return true
+  false
+
 func likeMatch*(value, pattern: string): bool =
   ## SQL style `LIKE`: `%` matches any run of characters (including none), `_`
   ## matches exactly one. Case sensitive.
@@ -273,6 +301,19 @@ proc unpackCond(n: NimNode): CondSpec =
       error("ydbsql: unsupported condition", n)
     unpackCond(n[0])
   of nnkInfix:
+    if n[0].eqIdent("in") or n[0].eqIdent("notin"):
+      # `field in [values]` (SQL `IN`) or `value in field` (Nim membership).
+      # `notin` is the Nim spelling of SQL `NOT IN` (`not in` does not parse).
+      let negated = n[0].eqIdent("notin")
+      let leftPath = fieldPath(n[1])
+      let rightPath = fieldPath(n[2])
+      if leftPath.len > 0:
+        return (leftPath, (if negated: coNotIn else: coIn),
+                n[2], newSeq[NimNode]())
+      if rightPath.len > 0:
+        return (rightPath, (if negated: coNotContains else: coContains),
+                n[1], newSeq[NimNode]())
+      error("ydbsql: `" & n[0].strVal & "` expects a field and a value or collection", n)
     let op = case n[0].strVal
       of "==": coEq
       of "!=": coNe
@@ -297,6 +338,29 @@ proc unpackCond(n: NimNode): CondSpec =
         error("ydbsql: `or` is not supported - use `and` or separate queries",
               pattern)
       return (fieldPath(n[0]), coLike, pattern, newSeq[NimNode]())
+
+    # `field between low and high` parses as
+    # Command(field, Command(between, Infix(and, low, high))).
+    if n.len == 2 and fieldPath(n[0]).len > 0 and
+       n[1].kind in {nnkCall, nnkCommand} and n[1].len == 2 and
+       n[1][0].eqIdent("between"):
+      let range = n[1][1]
+      if range.kind != nnkInfix or not range[0].eqIdent("and") or
+         range.len != 3:
+        error("ydbsql: `between` expects `low and high`", n)
+      return (fieldPath(n[0]), coBetween, range[1], @[range[2]])
+    # Call and method forms: between(field, low, high), field.between(low, high)
+    if n[0].kind == nnkDotExpr and n[0].len == 2 and
+       n[0][1].eqIdent("between") and n.len == 3:
+      let path = fieldPath(n[0][0])
+      if path.len == 0:
+        error("ydbsql: `between` expects a field name", n)
+      return (path, coBetween, n[1], @[n[2]])
+    if n[0].eqIdent("between") and n.len == 4:
+      let path = fieldPath(n[1])
+      if path.len == 0:
+        error("ydbsql: `between` expects a field name", n[1])
+      return (path, coBetween, n[2], @[n[3]])
 
     # Spatial predicates on a GeoPoint field:
     #   withinRadius(pos, center, km) / pos.withinRadius(center, km)
@@ -381,6 +445,10 @@ proc opIdent(op: CompareOp): NimNode =
   of coContains: bindSym"coContains"
   of coEndsWith: bindSym"coEndsWith"
   of coLike: bindSym"coLike"
+  of coIn: bindSym"coIn"
+  of coNotIn: bindSym"coNotIn"
+  of coNotContains: bindSym"coNotContains"
+  of coBetween: bindSym"coBetween"
   of coWithinRadius: bindSym"coWithinRadius"
   of coWithinSquare: bindSym"coWithinSquare"
   of coWithinBox: bindSym"coWithinBox"
@@ -419,6 +487,16 @@ proc testExpression(op: CompareOp, row, value: NimNode, field: string;
   of coContains: newCall(bindSym"fieldContains", access, value)
   of coEndsWith: newCall(bindSym"fieldEndsWith", access, value)
   of coLike: newCall(bindSym"fieldLike", access, value)
+  of coIn: newCall(bindSym"fieldIn", access, value)
+  of coNotIn:
+    newTree(nnkPrefix, ident"not", newCall(bindSym"fieldIn", access, value))
+  of coNotContains:
+    newTree(nnkPrefix, ident"not", newCall(bindSym"fieldContains", access, value))
+  of coBetween:
+    let lowLeg = newCall(ident">=", newCall(ident"cmp", access, value), newLit(0))
+    let highLeg = newCall(ident"<=", newCall(ident"cmp", access, extra[0]),
+                          newLit(0))
+    newTree(nnkInfix, ident"and", lowLeg, highLeg)
   of coWithinRadius:
     newCall(bindSym"withinRadius", access, value, extra[0])
   of coWithinSquare:
@@ -526,7 +604,9 @@ proc conditionStmt(T, altSym: NimNode, c: CondSpec): NimNode =
   let test = testLambda(T, testExpression(c.op, ident"row", valueSym,
                                           c.field, extraSyms))
   let valueExpr =
-    if c.op in {coWithinRadius, coWithinSquare, coWithinBox}: newLit("")
+    if c.op in {coWithinRadius, coWithinSquare, coWithinBox, coIn, coNotIn,
+                coBetween}:
+      newLit("")
     else: newCall(bindSym"conditionValue", opNode, valueSym)
   result = quote do:
     block:

@@ -100,6 +100,12 @@
     (`where(city like "%a%" and iso3 == "DEU" and age > 1)`): because `like` is
     a command call in Nim, the parser moves the `and` into the pattern, which
     the macro rewrites back (`normalizeCond`/`toDnf`).
+  - `in` predicate: SQL form `field in [v1, v2]` / `field notin [v1, v2]`
+    and Nim-style membership `value in field` / `value notin field` (for a
+    `seq` field every element is checked; for a `seq[object]` field its
+    string/`seq[string]` fields are checked).
+  - `between` predicate: `field between low and high` (inclusive), also
+    `between(field, low, high)` and `field.between(low, high)`.
   - `or` and parentheses: `where(city == "Bern" or city == "Zug")`,
     `where((a == 1 or b == 2) and c == 3)`. The condition of a `where` call is
     rewritten into disjunctive normal form (`Select.groups`), `and` binds

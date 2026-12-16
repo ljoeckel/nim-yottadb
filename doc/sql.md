@@ -81,6 +81,11 @@ Supported predicates:
 | `f.endsWith(v)`        | string suffix                                 | –     |
 | `f like v`             | SQL `LIKE` pattern: `%` any run, `_` one char | literal prefix |
 | `like(f, v)`           | the same, call syntax                         | literal prefix |
+| `f in [v1, v2]`        | SQL `IN`: `f` equals one of the values        | –     |
+| `f notin [v1, v2]`     | SQL `NOT IN`                                  | –     |
+| `v in f`               | membership in a `seq` or substring in a string| –     |
+| `v notin f`            | negated membership                            | –     |
+| `f between lo and hi`  | inclusive range `lo <= f <= hi`               | –     |
 
 Predicates are combined with `and` and `or`; `and` binds tighter (as in SQL) and
 parentheses group:
@@ -116,6 +121,24 @@ select(City).where(city like "%a%").where(iso3 == "DEU")   # chained
 ```
 
 `like` combines with `or` the same way (`where(name like "%a%" or city = "Basel")`).
+
+`in` works in both SQL and Nim spelling:
+
+```nim
+where(iso3 in ["DEU", "CHE"])
+where(city in @["Bern", "Zug"])
+where("HotSpot" in category)       # seq[string] membership
+where("HotSpot" in pois)           # seq[object]: string fields of elements
+where(iso3 notin ["DEU", "ESP"])  # SQL NOT IN (Nim spelling is notin)
+where("Unknown" notin pois)
+```
+
+`between` is inclusive (`low <= field <= high`) and also accepts call or method
+syntax (`between(age, 18, 30)`, `age.between(18, 30)`):
+
+```nim
+where(population between 1000000 and 2000000)
+```
 
 Getting the result:
 

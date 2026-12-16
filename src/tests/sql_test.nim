@@ -73,6 +73,30 @@ proc testWhereIndex() =
   # ... and a scan-based check on the same field
   assert select(Person).where(tags.contains("x")).count == 3
 
+  # SQL IN and Nim-style membership
+  assert select(Person).where(city in ["Bern", "Zug"]).count == 5
+  assert select(Person).where(name in ["Alice", "Bob"]).all.names.sorted ==
+         @["Alice", "Bob"]
+  assert select(Person).where("x" in tags).all.names.sorted ==
+         @["Alice", "Carol", "Frank"]
+  assert select(Person).where("ice" in name).all.names == @["Alice"]
+  assert select(Person).where(tags in ["x", "e"]).all.names.sorted ==
+         @["Alice", "Carol", "Eve", "Frank"]
+  assert select(Person).where(city notin ["Bern", "Zug"]).all.names.sorted ==
+         @["Eve", "Frank"]
+  assert select(Person).where("x" notin tags).all.names.sorted ==
+         @["Bob", "Dave", "Eve", "Grace"]
+
+  # BETWEEN (command syntax, call syntax and method syntax)
+  assert select(Person).where(age between 30 and 45).all.names.sorted ==
+         @["Alice", "Bob", "Eve"]
+  assert select(Person).where(city == "Bern" and age between 30 and 50)
+         .all.names.sorted == @["Alice", "Bob"]
+  assert select(Person).where(between(age, 30, 45)).all.names.sorted ==
+         @["Alice", "Bob", "Eve"]
+  assert select(Person).where(age.between(30, 45)).all.names.sorted ==
+         @["Alice", "Bob", "Eve"]
+
   # a where clause on a non-indexed field plus an index hit still filters
   assert select(Person).where(city == "Bern" and age > 40).all.names.sorted == @["Bob", "Grace"]
 
@@ -374,6 +398,13 @@ type
     id {.ID.}: string
     name {.INDEX: "id".}: string
     pos: GeoPoint
+  TagPoi = object
+    id {.ID.}: int
+    category: seq[string]
+  TagCity = object
+    id {.ID.}: string
+    name: string
+    pois {.REF.}: seq[TagPoi]
 
 const CUSTOMERS = [(1, "Ann", "Bern"), (2, "Ben", "Zug"),
                    (3, "Cid", "Basel"), (4, "Dee", "Bern")]
@@ -529,6 +560,33 @@ proc testJoinRef() =
     ^JoinCity
     ^JoinPoi
 
+proc testInQuery() =
+  Kill:
+    ^TagCity
+    ^TagPoi
+  saveObject(TagCity(id: "C1", name: "Alpha",
+                     pois: @[TagPoi(id: 1, category: @["Museum", "HotSpot"])]))
+  saveObject(TagCity(id: "C2", name: "Beta",
+                     pois: @[TagPoi(id: 2, category: @["Park"])]))
+
+  # value in a seq[object] field checks its string/seq[string] fields
+  let cities = select(TagCity).where("HotSpot" in pois).all
+  assert cities.len == 1 and cities[0].name == "Alpha"
+  assert select(TagCity).where("Park" in pois).all[0].name == "Beta"
+  assert select(TagCity).where("Unknown" in pois).count == 0
+
+  # SQL-style field in list also works on seq fields
+  assert select(TagCity).where(pois in ["HotSpot"]).all[0].name == "Alpha"
+
+  # negated forms (Nim spelling `notin`)
+  let other = select(TagCity).where("HotSpot" notin pois).all
+  assert other.len == 1 and other[0].name == "Beta"
+  assert select(TagCity).where(pois notin ["HotSpot"]).all[0].name == "Beta"
+
+  Kill:
+    ^TagCity
+    ^TagPoi
+
 proc testGeoQueries() =
   Kill:
     ^GeoCity
@@ -598,4 +656,5 @@ when isMainModule:
     test "nested field paths": testNestedFields()
     test "join": testJoin()
     test "join on ref": testJoinRef()
+    test "in queries": testInQuery()
     test "geo queries": testGeoQueries()
