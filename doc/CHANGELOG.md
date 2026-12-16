@@ -1,4 +1,4 @@
-# Changelog: v0.5.1 to v0.5.2
+# Changelog: v0.5.3 to v0.5.4
 
 ## New features
 
@@ -44,6 +44,10 @@
   `@gbl(1) = value` in addition to `@gbl = value`.
 - Exported string decompression helpers `decompressGzip`, `decompressZlib`,
   `decompressLz4` and `decompressZstd`.
+- Added `src/libs/ydbgeo.nim` with `GeoPoint`/`GeoBox` (`initGeoPoint`,
+  `initGeoBox`, `distanceKm`, `distanceMeters`, `distanceSquaredKm`,
+  `boundingBox`, `withinRadius`, `withinSquare`, `withinBox`), exported from
+  `yottadb`.
 - `OrderItr` distinguishes start points from nodes: a subscript that addresses an
   existing node iterates its children (`OrderItr ^LL("HAUS")` and
   `OrderItr ^LL(house)` -> `ELEKTRIK`, ...), a key without children stays the
@@ -66,8 +70,11 @@
     the rows of two tables on one field each (the SQL
     `INNER JOIN ... ON user.id = order.customerId`). Either side may be a type
     or a `select` query; the lookup of the right rows is an index hit when the
-    right join field has an `{.INDEX.}` pragma. `all`, `count` and `first` work
-    on a join as on a query.
+    right join field has an `{.INDEX.}` pragma. Join fields may be unqualified,
+    qualified by type name, or qualified by the enclosing loop variables
+    (`c.poi == p.id`). `all`, `count` and `first` work on a join as on a query.
+    When the right join field is the type's single `{.ID.}` field, the match
+    lookup loads the record directly by key instead of scanning.
   - left joins: `for (u, o) in select(User).leftJoin(Order, id == customerId)`
     keeps every left row and yields `(left, Option[right])`, so a row without a
     match comes back as `none` (the SQL
@@ -119,7 +126,7 @@
     its input. A `having` on the `groupBy` result filters aggregated rows by
     their aliases (`groupBy(city, cnt = count()).having(cnt > 1)`).
 - Index entries now store the **record key** instead of the id field value:
-  `^<Table><FIELD>(value, record subscripts...)`. This is what makes an index
+  `^%<Type><FIELD>(value, record subscripts...)`. This is what makes an index
   hit loadable for multi subscript records (`saveObject(@[country, city], o)`),
   which the old `(value, id)` form could not express. Records indexed by older
   versions have to be re-saved (the stale nodes can be removed by killing the
@@ -140,7 +147,8 @@
   `YdbError` for a missing referenced record; deleting the owner never deletes
   the referenced records. An `{.INDEX.}` on a `{.REF.}` field indexes the ids
   without loading them. `{.REF, LAZY.}` fields are skipped by `loadObject` by
-  default (`lazy = true`); pass `lazy = false` to load them eagerly.
+  default (`lazy = true`); pass `lazy = false` to load them eagerly (also
+  supported by `tryLoadObject`).
 - **A record is now one MUMPS tree.** Embedded objects, tuples and
   `seq[object]` elements are stored *inline* below their field name
   (`^Customer(1,"profile","customerType")="1"`) instead of in a global per type
@@ -216,11 +224,14 @@
   QueryItr/OrderItr postfixes.
 - `src/tests/callin.nim` now configures its own call-in fixtures and skips
   cleanly when YottaDB or the fixtures are unavailable.
+- Added SQL and serialization coverage for `{.ID.}`/`{.REF.}` (single objects,
+  sequences and lazy loading), index maintenance, query joins, grouping/having
+  and geospatial predicates.
 - All unit tests compile with both `--threads:off` and `--threads:on`.
 
 ## Tooling and documentation
 
-- Bumped the package version from 0.5.1 to 0.5.2.
+- Bumped the package version from 0.5.3 to 0.5.4.
 - Updated the Nimble test, example and benchmark lists.
 - Added `src/tests/callin_types` and `m/*.o` to `.gitignore`.
 - `src/examples/sayHello.nim` simplified to focus on `Set:`/`Get` and the

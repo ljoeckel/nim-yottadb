@@ -35,6 +35,15 @@ The nim-yottadb implementation delievers the following features:
 - Iterators for 'Query' and 'Order'
 - Indirection with @
 - Database globals as ordinary values
+- Object serialization (`saveObject` / `loadObject` / `deleteObject`) with
+  `{.ID.}`, `{.REF.}`, `{.REF, LAZY.}` and `{.INDEX.}` pragmas and inline
+  record storage (`^%<Type><FIELD>` index globals)
+- [SQL-like query layer](doc/sql.md): `select(...).where(...).orderBy(...)`,
+  `groupBy`/`having`, joins (inner/left/right/full), text queries and
+  index-aware execution
+- Geospatial `GeoPoint` support with `withinRadius`, `withinSquare` and
+  `withinBox` queries
+- Typed Call-In interface wrapper (`ydbci`)
 
 ```nim
 # Indirection
@@ -64,6 +73,31 @@ ydb:
 ```
 
 All API-Calls are available in a single- or multi-threaded version and ara automatically selected via the **when compileOption("threads")**
+
+### SQL and geospatial queries
+
+Serialized Nim objects can be queried with a typed, index-aware query builder.
+Fields marked with `{.INDEX.}` are indexed under `^%<Type><FIELD>`, and
+`{.REF.}` fields link to records in other globals:
+
+```nim
+import yottadb
+
+type
+  City = object
+    id {.ID.}: string
+    city {.INDEX: "id".}: string
+    iso3: string
+    pos: GeoPoint
+
+let center = initGeoPoint(50.11, 8.68)
+for c in select(City).where(iso3 == "DEU" and withinRadius(pos, center, 50.0))
+                  .orderBy(city).limit(10):
+  echo c.city, " ", distanceKm(c.pos, center)
+```
+
+Grouping, aggregation, joins and the text form are described in
+[doc/sql.md](doc/sql.md).
 
 ### No Maximum Record size
 The YottaDB limit of 1MB for record size is no longer in effect. nim-yottadb handles larger record sizes up to 99_999_999 MB. The size is only limited due to memory constraints.
