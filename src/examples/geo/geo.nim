@@ -12,15 +12,13 @@ type
         iso3: string
         poi_name {.INDEX: "id".}: string
         category: seq[string]
+        #pos {.INDEX: "id".}: GeoPoint
         pos: GeoPoint
 
     City = object
         id {.ID.} : string
         iso3 {.INDEX: "id".}: string
         city {.INDEX: "id".}: string
-        #id: string
-        #iso3 {.ID, INDEX: "id".}: string
-        #city {.ID, INDEX: "id".}: string
         pos: GeoPoint
         population: int
         city_ascii: string
@@ -28,8 +26,8 @@ type
         iso2: string
         admin_name: string
         capital: string
-        pois {.REF.}: seq[POI]
-        poi {.REF, LAZY.}: POI
+        #pois {.REF.}: seq[POI]
+        #poi {.REF, LAZY.}: POI
         
 
 
@@ -73,8 +71,8 @@ proc setupCities() =
             capital: rows[8],
             population: getFloat(rows[9]).int,
             id: rows[10],
-            pois: @[poi],
-            poi: poi
+            #pois: @[poi],
+            #poi: poi
         )    
 
         #let id = @[city.iso3, city.city]
@@ -125,7 +123,7 @@ if isMainModule:
         ^%POICATEGORY
         ^CNT("poi")
     setupCities()
-    #setupPoi()
+    setupPoi()
 
     # for country in OrderItr ^City:
     #   for numberOfCities in OrderItr ^City(country).count:
@@ -221,12 +219,8 @@ if isMainModule:
     let rows = select(City).where(iso3 = "USA").groupBy(city, cnt = count()).having(cnt > 6)
     echo rows
 
-    for r in select(City).where(city = "Frankfurt"):
-        echo r
-        echo loadObject[City](@[r.id], lazy = false).poi
-
-    for (city, poi) in select(City).where(city == "Frankfurt").join(POI, city.poi == poi.id):
-        echo poi
+    #for (city, poi) in select(City).where(city == "Frankfurt").join(POI, city.poi == poi.id):
+    #    echo poi
 
     #for (city, poi) in select(City).join(POI, city.poi == poi.id):
     #    echo city.city, " ", poi.poi_name
@@ -239,36 +233,39 @@ if isMainModule:
                        .orderBy(city).limit(50):
         echo c.city, " ", distanceKm(c.pos, frankfurt)
 
+    echo "-- select(POI).where(withinRadius(pos, frankfurt, 500.0) --"
+    for c in select(POI).where(withinRadius(pos, frankfurt, 500.0)):
+        echo c.city, " ", distanceKm(c.pos, frankfurt)
 
-    timed:
-        var c = select(City).count
-        echo "c.count=", c
-    timed:        
-        c = select(City).where(iso3 == "DEU").count
-        echo "iso3 in DEU, c.count=", c
-    timed:        
-        c = select(City).where(iso3 == "DEU" and city in ["Frankfurt", "Berlin", "München"]).count
-        echo "iso3 in DEU and city in [Frankfurt,Berlin,München], c.count=", c
-    timed:        
-        c = select(City).where((iso3 == "ESP" or iso3 == "DEU") and city in ["Madrid", "Frankfurt", "Berlin", "München"]).count
-        echo "(iso3 == ESP or DEU) and city in [Madrid, Frankfurt,Berlin,München], c.count=", c
-        for c in select(City).where((iso3 == "ESP" or iso3 == "DEU") and city in ["Madrid", "Frankfurt", "Berlin", "München"]):
-            echo c.iso3," ", c.city
-    timed:        
-        c = select(City).where(iso3 in ["DEU"]).count
-        echo "iso3 in [DEU], c.count=", c
-    timed:        
-        c = select(City).where("DEU" in iso3).count
-        echo "DEU in iso3, c.count=", c
-    timed:        
-        c = select(City).where(iso3 in ["DEU", "ESP"]).count
-        echo "iso3 in [DEU,ESP] c.count=", c
-    timed:
-        c = select(City).where(iso3 notin ["DEU"]).count
-        echo "iso3 notin [DEU] c=", c
-    timed:
-        c = select(City).where(iso3 notin ["DEU", "ESP"]).count
-        echo "iso3 notin [DEU, ESP] c=", c
+    # timed:
+    #     var c = select(City).count
+    #     echo "c.count=", c
+    # timed:        
+    #     c = select(City).where(iso3 == "DEU").count
+    #     echo "iso3 in DEU, c.count=", c
+    # timed:        
+    #     c = select(City).where(iso3 == "DEU" and city in ["Frankfurt", "Berlin", "München"]).count
+    #     echo "iso3 in DEU and city in [Frankfurt,Berlin,München], c.count=", c
+    # timed:        
+    #     c = select(City).where((iso3 == "ESP" or iso3 == "DEU") and city in ["Madrid", "Frankfurt", "Berlin", "München"]).count
+    #     echo "(iso3 == ESP or DEU) and city in [Madrid, Frankfurt,Berlin,München], c.count=", c
+    #     for c in select(City).where((iso3 == "ESP" or iso3 == "DEU") and city in ["Madrid", "Frankfurt", "Berlin", "München"]):
+    #         echo c.iso3," ", c.city
+    # timed:        
+    #     c = select(City).where(iso3 in ["DEU"]).count
+    #     echo "iso3 in [DEU], c.count=", c
+    # timed:        
+    #     c = select(City).where("DEU" in iso3).count
+    #     echo "DEU in iso3, c.count=", c
+    # timed:        
+    #     c = select(City).where(iso3 in ["DEU", "ESP"]).count
+    #     echo "iso3 in [DEU,ESP] c.count=", c
+    # timed:
+    #     c = select(City).where(iso3 notin ["DEU"]).count
+    #     echo "iso3 notin [DEU] c=", c
+    # timed:
+    #     c = select(City).where(iso3 notin ["DEU", "ESP"]).count
+    #     echo "iso3 notin [DEU, ESP] c=", c
 
     #var c  = select(City).where(iso3 in ["DEU", "ESP"]):
     #echo c.len
@@ -279,5 +276,5 @@ if isMainModule:
     #for c in select(City).where(iso3 in ["DEU", "ESP"] and "HotSpot" in pois):
     #    echo c     
 
-    for c in select(City).where(iso3 == "DEU").where(population between 100000 and 200000):
-        echo c
+    #for c in select(City).where(iso3 == "DEU").where(population between 100000 and 200000):
+    #    echo c
